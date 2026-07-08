@@ -509,7 +509,8 @@ func (h *UIVerifyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	render(w, r, http.StatusOK, templates.CapabilityCardFragment(cap, dec, scanID, h.baseURL, result.AllDecided, scan, false))
 }
 
-// AuditPageHandler serves GET /audit/{repo_id}[?from=...&to=...].
+// AuditPageHandler serves GET /audit/{owner}/{repo} — the governance audit page.
+// Accepts both legacy numeric IDs (/audit/123) and owner/repo form (/audit/org/repo).
 type AuditPageHandler struct {
 	store     storage.Store
 	sessions  *auth.SessionStore
@@ -521,6 +522,8 @@ func NewAuditPageHandler(store storage.Store, sessions *auth.SessionStore, rbacC
 	return &AuditPageHandler{store: store, sessions: sessions, rbacCache: rbacCache, fetchPerm: fetchPerm}
 }
 
+const auditPageLimit = 50
+
 func (h *AuditPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sess := auth.SessionFrom(r)
 	if sess == nil {
@@ -528,21 +531,29 @@ func (h *AuditPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	repoIDStr := strings.TrimPrefix(r.URL.Path, "/audit/")
-	repoID, err := strconv.ParseInt(repoIDStr, 10, 64)
-	if err != nil || repoID == 0 {
+	path := strings.TrimPrefix(r.URL.Path, "/audit/")
+	if path == "" {
 		http.Redirect(w, r, "/dashboard", http.StatusFound)
 		return
 	}
 
 	ctx := r.Context()
-	repo, _ := h.store.GetRepository(ctx, repoID)
-	repoName := fmt.Sprintf("repo #%d", repoID)
-	if repo != nil {
-		repoName = repo.FullName
+
+	// Resolve repo: try numeric ID first (backward compat), then owner/repo string.
+	var repo *storage.Repository
+	if repoID, err := strconv.ParseInt(path, 10, 64); err == nil && repoID > 0 {
+		repo, _ = h.store.GetRepository(ctx, repoID)
+	} else {
+		repo, _ = h.store.FindRepoByName(ctx, path)
+	}
+	if repo == nil {
+		render(w, r, http.StatusNotFound,
+			templates.ErrorPage(sess.GitHubLogin, sess.AvatarURL, "Repository not found: "+path))
+		return
 	}
 
-	if h.rbacCache != nil && h.fetchPerm != nil && repo != nil && repo.FullName != "" {
+	// RBAC: Admin required.
+	if h.rbacCache != nil && h.fetchPerm != nil {
 		parts := strings.SplitN(repo.FullName, "/", 2)
 		if len(parts) == 2 {
 			if _, err := h.rbacCache.Enforce(ctx, sess.GitHubLogin, sess.AccessToken,
@@ -550,52 +561,83 @@ func (h *AuditPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				slog.Warn("audit page: rbac denied", "login", sess.GitHubLogin, "repo", repo.FullName)
 				render(w, r, http.StatusForbidden,
 					templates.ErrorPage(sess.GitHubLogin, sess.AvatarURL,
-						"The audit trail is visible to maintainers and admins on this repository only."))
+						"The audit trail is restricted to repository maintainers and admins."))
 				return
 			}
 		}
 	}
 
-	fromStr := r.URL.Query().Get("from")
-	toStr := r.URL.Query().Get("to")
+	q := r.URL.Query()
+	fromStr := q.Get("from")
+	toStr := q.Get("to")
+	devFilter := q.Get("developer")
+	catFilter := q.Get("category")
+	decFilter := q.Get("decision")
 
-	var from, to time.Time
-	if fromStr != "" {
-		from, _ = time.Parse("2006-01-02", fromStr)
-		if from.IsZero() {
-			from, _ = time.Parse(time.RFC3339, fromStr)
-		}
-	}
-	if toStr != "" {
-		to, _ = time.Parse("2006-01-02", toStr)
-		if !to.IsZero() {
-			to = to.Add(24*time.Hour - time.Second) // end of day
-		} else {
-			to, _ = time.Parse(time.RFC3339, toStr)
+	reviewed, total, _ := h.store.GetReviewCoverage(ctx, repo.ID)
+	var coveragePct float64
+	if total > 0 {
+		coveragePct = float64(reviewed) / float64(total) * 100
+		if coveragePct > 100 {
+			coveragePct = 100
 		}
 	}
 
-	entries, err := h.store.GetAuditTrail(ctx, repoID, from, to)
-	if err != nil {
-		slog.Error("audit page: get trail", "repo_id", repoID, "error", err)
+	medianRate, _ := h.store.GetRubberStampRisk(ctx, repo.ID)
+	risk := rubberStampRisk(medianRate)
+
+	manifestVer, manifestSHA, manifestUpdated, _ := h.store.GetManifestVersion(ctx, repo.ID)
+
+	rows, hasMore, _ := h.store.GetDecisionHistory(ctx, repo.ID,
+		devFilter, catFilter, decFilter, auditPageLimit, time.Time{}, "")
+
+	var nextCursorTime, nextCursorID string
+	if hasMore && len(rows) > 0 {
+		last := rows[len(rows)-1]
+		nextCursorTime = last.DecidedAt.UTC().Format(time.RFC3339)
+		nextCursorID = last.DecisionID
 	}
 
 	data := templates.AuditPageData{
-		Login:    sess.GitHubLogin,
-		Avatar:   sess.AvatarURL,
-		RepoID:   repoID,
-		RepoName: repoName,
-		From:     fromRFC3339(from),
-		To:       fromRFC3339(to),
-		Entries:  entries,
+		Login:           sess.GitHubLogin,
+		Avatar:          sess.AvatarURL,
+		RepoName:        repo.FullName,
+		DateFrom:        fromStr,
+		DateTo:          toStr,
+		ReviewedCount:   reviewed,
+		TotalCount:      total,
+		CoveragePct:     coveragePct,
+		RubberStampRisk: risk,
+		MedianRate:      medianRate,
+		ManifestVersion: manifestVer,
+		ManifestSHA:     manifestSHA,
+		ManifestUpdated: manifestUpdated,
+		Rows:            rows,
+		HasMore:         hasMore,
+		NextCursorTime:  nextCursorTime,
+		NextCursorID:    nextCursorID,
+		DeveloperFilter: devFilter,
+		CategoryFilter:  catFilter,
+		DecisionFilter:  decFilter,
 	}
 
-	// HTMX partial: return just the swappable section
 	if r.Header.Get("HX-Request") == "true" {
-		render(w, r, http.StatusOK, templates.AuditTable(data))
+		render(w, r, http.StatusOK, templates.AuditContent(data))
 		return
 	}
 	render(w, r, http.StatusOK, templates.Audit(data))
+}
+
+// rubberStampRisk maps a median confirm rate to a risk label.
+func rubberStampRisk(medianRate float64) string {
+	switch {
+	case medianRate >= 0.70:
+		return "HIGH"
+	case medianRate >= 0.50:
+		return "MODERATE"
+	default:
+		return "LOW"
+	}
 }
 
 // GraphPageHandler serves GET /graph — cross-repo confirmed capability table.

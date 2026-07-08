@@ -2,153 +2,244 @@ package templates
 
 import (
 	"fmt"
+	"strings"
 	"time"
+
 	"github.com/tass-security/tass/internal/storage"
 )
 
-// AuditPageData bundles everything needed for the audit trail page.
+// AuditPageData bundles everything needed for the /audit/:repo governance page.
 type AuditPageData struct {
-	Login    string
-	Avatar   string
-	RepoID   int64
-	RepoName string
-	From     string // RFC3339 or "" for all time
-	To       string // RFC3339 or "" for all time
-	Entries  []storage.AuditEntry
+	Login           string
+	Avatar          string
+	RepoName        string
+	DateFrom        string // "2006-01-02" filter bound
+	DateTo          string // "2006-01-02" filter bound
+	ReviewedCount   int
+	TotalCount      int
+	CoveragePct     float64 // 0–100
+	RubberStampRisk string  // "LOW", "MODERATE", "HIGH"
+	MedianRate      float64
+	ManifestVersion int
+	ManifestSHA     string
+	ManifestUpdated time.Time
+	Rows            []storage.CapabilityDecisionRow
+	HasMore         bool
+	NextCursorTime  string
+	NextCursorID    string
+	DeveloperFilter string
+	CategoryFilter  string
+	DecisionFilter  string
 }
 
-// Audit renders the /audit/{repo_id} timeline page.
+// Audit renders the full /audit/:repo governance page.
 templ Audit(d AuditPageData) {
-	@Page(d.RepoName+" — Audit", d.Login, d.Avatar) {
-		<div class="page-header" style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px">
-			<div>
-				<h2>Audit Trail</h2>
-				<p>
-					<a href="/dashboard">← Dashboard</a>
-					· { d.RepoName }
-				</p>
-			</div>
-			if d.RepoName != "" {
-				<a href={ templ.SafeURL(fmt.Sprintf("/compliance/%s?framework=all", d.RepoName)) }
-					style="font-size:13px;padding:6px 14px;border:1px solid var(--purple);border-radius:6px;color:var(--purple);text-decoration:none;white-space:nowrap">
-					Compliance report ↗
-				</a>
-			}
-		</div>
-
-		<div style="display:flex;align-items:flex-end;gap:16px;margin-bottom:24px;flex-wrap:wrap">
-			<form
-				hx-get={ fmt.Sprintf("/audit/%d", d.RepoID) }
-				hx-target="#audit-section"
-				hx-swap="outerHTML"
-				hx-push-url="true"
-				style="display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap"
-			>
-				<div>
-					<label style="display:block;font-size:12px;color:var(--fg2);margin-bottom:4px;font-weight:500">From</label>
-					<input
-						type="date"
-						name="from"
-						value={ dateOnly(d.From) }
-						style="padding:6px 10px;border:0.5px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);font-size:13px;font-family:var(--sans)"
-					/>
-				</div>
-				<div>
-					<label style="display:block;font-size:12px;color:var(--fg2);margin-bottom:4px;font-weight:500">To</label>
-					<input
-						type="date"
-						name="to"
-						value={ dateOnly(d.To) }
-						style="padding:6px 10px;border:0.5px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);font-size:13px;font-family:var(--sans)"
-					/>
-				</div>
-				<button type="submit" class="btn btn-primary" style="padding:7px 18px">Filter</button>
-			</form>
-			<a
-				href={ templ.SafeURL(fmt.Sprintf("/api/audit/export?repo_id=%d&from=%s&to=%s", d.RepoID, d.From, d.To)) }
-				class="btn"
-				style="padding:7px 16px;margin-left:auto"
-			>Export CSV ↓</a>
-		</div>
-
-		<div id="audit-section">
-			@AuditTable(d)
-		</div>
+	@Page("Capability Governance Audit — "+d.RepoName, d.Login, d.Avatar) {
+		@AuditContent(d)
 	}
 }
 
-// AuditTable is the swappable section returned by HTMX date-filter requests.
-templ AuditTable(d AuditPageData) {
-	if len(d.Entries) == 0 {
-		<p style="color:var(--fg2);padding:24px 0">No audit events found for this date range.</p>
-	} else {
-		<div class="section-title">{ fmt.Sprintf("%d events", len(d.Entries)) }</div>
+// AuditContent is the swappable inner section (returned for HTMX filter requests).
+templ AuditContent(d AuditPageData) {
+	<div id="audit-content">
+		<!-- PAGE HEADER -->
+		<div class="audit-page-header">
+			<div class="audit-header-left">
+				<div class="audit-breadcrumb">{ auditOrgName(d.RepoName) } / { auditRepoShort(d.RepoName) } / Audit Trail</div>
+				<div class="audit-date-range">
+					<form hx-get={ fmt.Sprintf("/audit/%s", d.RepoName) }
+						hx-target="#audit-content"
+						hx-push-url="true"
+						style="display:inline-flex;align-items:center;gap:6px">
+						<input type="date" name="from" value={ d.DateFrom }
+							class="date-input" onchange="this.form.requestSubmit()"/>
+						<span class="audit-breadcrumb">—</span>
+						<input type="date" name="to" value={ d.DateTo }
+							class="date-input" onchange="this.form.requestSubmit()"/>
+						<input type="hidden" name="developer" value={ d.DeveloperFilter }/>
+						<input type="hidden" name="category" value={ d.CategoryFilter }/>
+						<input type="hidden" name="decision" value={ d.DecisionFilter }/>
+					</form>
+				</div>
+				<h2 class="audit-title">Capability Governance Audit — { auditRepoShort(d.RepoName) }</h2>
+			</div>
+			<div class="audit-export-block">
+				<form method="POST" action={ templ.SafeURL(fmt.Sprintf("/api/audit/%s/export", d.RepoName)) }>
+					<button type="submit" class="export-btn">Export Audit Report ↓</button>
+				</form>
+				<div class="export-annotation">Generates PDF + CSV evidence package</div>
+			</div>
+		</div>
+
+		<!-- HERO COMPLIANCE CARD -->
+		<div class="hero-card">
+			<div class="hero-col hero-col-left">
+				<div class="metric-label">REVIEW COVERAGE</div>
+				<div class="coverage-value">{ fmt.Sprintf("%.1f", d.CoveragePct) }%</div>
+				<div class="coverage-subtitle">
+					{ fmt.Sprintf("%d of %d", d.ReviewedCount, d.TotalCount) } detected capabilities formally reviewed
+				</div>
+				<div class="coverage-track">
+					<div class="coverage-fill" style={ fmt.Sprintf("width:%.1f%%", clampPct(d.CoveragePct)) }></div>
+				</div>
+			</div>
+			<div class="hero-divider"></div>
+			<div class="hero-col hero-col-center">
+				<div class="metric-label">RUBBER-STAMP RISK</div>
+				<div class={ "risk-value risk-" + strings.ToLower(d.RubberStampRisk) }>{ d.RubberStampRisk }</div>
+				<div class="metric-sub">Median override rate: { fmt.Sprintf("%.0f", d.MedianRate*100) }%</div>
+			</div>
+			<div class="hero-divider"></div>
+			<div class="hero-col hero-col-right">
+				<div class="metric-label">MANIFEST VERSION</div>
+				<div class="manifest-version-value">v{ fmt.Sprintf("%d", d.ManifestVersion) }</div>
+				<div class="metric-sub">Last updated { d.ManifestUpdated.Format("2006-01-02") }</div>
+				<div class="manifest-sha">sha: { shortSHA(d.ManifestSHA) }</div>
+			</div>
+		</div>
+
+		<!-- COMPLIANCE BADGES -->
+		<div class="compliance-badges-row">
+			<span class="compliance-badge" title="Deny-all, permit-by-exception capability control">NIST CM-7(5)</span>
+			<span class="compliance-badge" title="Tamper-evident audit trail with non-repudiation">NIST AU-10(3)</span>
+			<span class="compliance-badge" title="Logical access controls with documented authorization">SOC2 CC6.1</span>
+		</div>
+
+		<!-- DECISION HISTORY TABLE -->
+		<div class="decision-section-header">
+			<div class="metric-label">CAPABILITY DECISION HISTORY</div>
+			<div class="audit-filters">
+				<select name="developer"
+					hx-get={ fmt.Sprintf("/audit/%s", d.RepoName) }
+					hx-target="#audit-content"
+					hx-push-url="true"
+					hx-include="[name='category'],[name='decision'],[name='from'],[name='to']"
+					class="filter-select">
+					<option value="" selected?={ d.DeveloperFilter == "" }>Developer ▾</option>
+					<option value={ d.DeveloperFilter } selected?={ d.DeveloperFilter != "" }>{ d.DeveloperFilter }</option>
+				</select>
+				<input type="hidden" name="category" value={ d.CategoryFilter }/>
+				<input type="hidden" name="decision" value={ d.DecisionFilter }/>
+				<input type="hidden" name="from" value={ d.DateFrom }/>
+				<input type="hidden" name="to" value={ d.DateTo }/>
+				<select name="category"
+					hx-get={ fmt.Sprintf("/audit/%s", d.RepoName) }
+					hx-target="#audit-content"
+					hx-push-url="true"
+					hx-include="[name='developer'],[name='decision'],[name='from'],[name='to']"
+					class="filter-select">
+					<option value="" selected?={ d.CategoryFilter == "" }>Category ▾</option>
+					<option value="network_access" selected?={ d.CategoryFilter == "network_access" }>Network access</option>
+					<option value="external_dependency" selected?={ d.CategoryFilter == "external_dependency" }>Dependency</option>
+					<option value="database_operation" selected?={ d.CategoryFilter == "database_operation" }>Database</option>
+					<option value="filesystem_operation" selected?={ d.CategoryFilter == "filesystem_operation" }>Filesystem</option>
+					<option value="privilege_pattern" selected?={ d.CategoryFilter == "privilege_pattern" }>Privilege</option>
+					<option value="external_api" selected?={ d.CategoryFilter == "external_api" }>External API</option>
+					<option value="llm_execution" selected?={ d.CategoryFilter == "llm_execution" }>LLM Execution</option>
+				</select>
+				<select name="decision"
+					hx-get={ fmt.Sprintf("/audit/%s", d.RepoName) }
+					hx-target="#audit-content"
+					hx-push-url="true"
+					hx-include="[name='developer'],[name='category'],[name='from'],[name='to']"
+					class="filter-select">
+					<option value="" selected?={ d.DecisionFilter == "" }>Decision ▾</option>
+					<option value="confirmed" selected?={ d.DecisionFilter == "confirmed" }>Confirmed</option>
+					<option value="reverted" selected?={ d.DecisionFilter == "reverted" }>Reverted</option>
+				</select>
+			</div>
+		</div>
+
 		<div class="table-wrap">
-			<table>
+			<table class="decision-table">
 				<thead>
 					<tr>
-						<th>When</th>
-						<th>Type</th>
-						<th>Details</th>
-						<th>Actor</th>
+						<th>TIMESTAMP</th>
+						<th>CAPABILITY ID</th>
+						<th>CATEGORY</th>
+						<th>DECISION</th>
+						<th>REVIEWER</th>
+						<th>JUSTIFICATION</th>
+						<th></th>
 					</tr>
 				</thead>
-				<tbody>
-					for _, e := range d.Entries {
-						<tr>
-							<td style="white-space:nowrap;color:var(--fg2)">{ e.Timestamp.UTC().Format("Jan 2, 2006 15:04") }</td>
-							<td>@auditKindPill(e.Kind)</td>
-							<td>@auditDetails(e)</td>
-							<td style="font-family:var(--mono);font-size:12px">{ auditActor(e) }</td>
-						</tr>
-					}
+				<tbody id="decision-table-body">
+					@AuditDecisionRows(d.Rows, d.RepoName)
 				</tbody>
 			</table>
 		</div>
+
+		<!-- PAGINATION FOOTER -->
+		<div class="audit-pagination">
+			<span class="audit-showing">
+				Showing { fmt.Sprintf("%d", len(d.Rows)) } of { fmt.Sprintf("%d", d.ReviewedCount) } reviewed capabilities
+			</span>
+			if d.HasMore {
+				<a hx-get={ fmt.Sprintf("/api/audit/%s/history", d.RepoName) }
+					hx-vals={ fmt.Sprintf(`{"cursor_time":%q,"cursor_id":%q}`, d.NextCursorTime, d.NextCursorID) }
+					hx-target="#decision-table-body"
+					hx-swap="beforeend"
+					class="load-more-link">Load more</a>
+			}
+		</div>
+	</div>
+}
+
+// AuditDecisionRows renders only the <tr> elements — used for both full render and "load more" HTMX appends.
+templ AuditDecisionRows(rows []storage.CapabilityDecisionRow, repoName string) {
+	for _, row := range rows {
+		<tr class={ auditRowClass(row.Decision) }>
+			<td class="ts-cell">{ row.DecidedAt.UTC().Format("2006-01-02 15:04 UTC") }</td>
+			<td class="cap-id-cell">{ row.CapabilityID }</td>
+			<td><span class={ "cap-badge " + auditCategoryBadgeClass(row.Category) }>{ auditCategoryLabel(row.Category) }</span></td>
+			<td class={ "decision-cell decision-" + row.Decision }>{ auditDecisionLabel(row.Decision) }</td>
+			<td class="reviewer-cell">{ row.ReviewerEmail }</td>
+			<td class="justification-cell">
+				if len(row.JustificationFull) > 0 {
+					<details>
+						<summary class="justification-summary">{ truncateJust(row.JustificationFull, 60) }</summary>
+						<div class="justification-full">{ row.JustificationFull }</div>
+					</details>
+				}
+			</td>
+			<td>
+				if row.ManifestDiffURL != "" {
+					<a href={ templ.SafeURL(row.ManifestDiffURL) } target="_blank" class="diff-link" title="View Commit">↗</a>
+				}
+			</td>
+		</tr>
 	}
 }
 
-templ auditKindPill(kind storage.AuditEventKind) {
-	if kind == storage.AuditKindDecision {
-		<span class="status-pill" style="background:var(--accent-bg);color:var(--accent-fg)">Decision</span>
-	} else {
-		<span class="status-pill" style="background:var(--purple-bg);color:var(--purple-fg)">Manifest</span>
-	}
-}
-
-templ auditDetails(e storage.AuditEntry) {
-	if e.Kind == storage.AuditKindDecision {
-		<span class={ auditDecisionClass(e.Decision) }>{ auditDecisionLabel(e.Decision) }</span>
-		<span style="font-family:var(--mono);font-size:12px;color:var(--fg2);margin-left:6px">{ e.CapabilityID }</span>
-		if e.ScanID != "" {
-			<a href={ templ.SafeURL("/verify/" + e.ScanID) } style="margin-left:8px;font-size:12px">view scan ↗</a>
-		}
-	} else {
-		<span style="font-family:var(--mono);font-size:12px;color:var(--fg2)">commit { shortSHA(e.CommitSHA) }</span>
-	}
+// AuditDecisionDetail is the expansion row returned by the detail API endpoint.
+templ AuditDecisionDetail(row storage.CapabilityDecisionRow) {
+	<tr class="detail-expansion-row">
+		<td colspan="7">
+			<div class="detail-content">
+				<strong>Full justification:</strong>
+				<p>{ row.JustificationFull }</p>
+				<span class="detail-meta">PR #{ fmt.Sprintf("%d", row.PRNumber) } · { row.ReviewerEmail } · { row.DecidedAt.UTC().Format("2006-01-02 15:04 UTC") }</span>
+			</div>
+		</td>
+	</tr>
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-func auditActor(e storage.AuditEntry) string {
-	if e.Kind == storage.AuditKindDecision {
-		return "@" + e.DecidedBy
+func auditOrgName(fullName string) string {
+	parts := strings.SplitN(fullName, "/", 2)
+	if len(parts) == 2 {
+		return parts[0]
 	}
-	return "@" + e.CommittedBy
+	return fullName
 }
 
-func auditDecisionClass(decision string) string {
-	if decision == "confirm" {
-		return "status-pill status-verified"
+func auditRepoShort(fullName string) string {
+	parts := strings.SplitN(fullName, "/", 2)
+	if len(parts) == 2 {
+		return parts[1]
 	}
-	return "status-pill status-pending"
-}
-
-func auditDecisionLabel(decision string) string {
-	if decision == "confirm" {
-		return "Confirmed"
-	}
-	return "Reverted"
+	return fullName
 }
 
 func shortSHA(sha string) string {
@@ -156,6 +247,79 @@ func shortSHA(sha string) string {
 		return sha[:7]
 	}
 	return sha
+}
+
+func clampPct(pct float64) float64 {
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+func truncateJust(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+func auditRowClass(decision string) string {
+	if decision == "reverted" {
+		return "row-reverted"
+	}
+	return ""
+}
+
+func auditDecisionLabel(decision string) string {
+	if decision == "confirmed" {
+		return "Confirmed"
+	}
+	return "Reverted"
+}
+
+func auditCategoryBadgeClass(cat string) string {
+	switch cat {
+	case "external_dependency":
+		return "dep"
+	case "external_api":
+		return "net"
+	case "network_access":
+		return "net"
+	case "database_operation":
+		return "db"
+	case "filesystem_operation":
+		return "fs"
+	case "privilege_pattern":
+		return "priv"
+	case "llm_execution":
+		return "priv"
+	default:
+		return "net"
+	}
+}
+
+func auditCategoryLabel(cat string) string {
+	switch cat {
+	case "external_dependency":
+		return "Dependency"
+	case "external_api":
+		return "External API"
+	case "network_access":
+		return "Network"
+	case "database_operation":
+		return "Database"
+	case "filesystem_operation":
+		return "Filesystem"
+	case "privilege_pattern":
+		return "Privilege"
+	case "llm_execution":
+		return "LLM Exec"
+	default:
+		return cat
+	}
 }
 
 func dateOnly(ts string) string {

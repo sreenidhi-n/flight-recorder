@@ -168,6 +168,18 @@ func (m *memStore) SetInstallationMeta(_ context.Context, id int64, soloMode boo
 func (m *memStore) GetInstallationSoloMode(_ context.Context, id int64) (bool, error) {
 	return false, nil
 }
+func (m *memStore) GetReviewCoverage(_ context.Context, _ int64) (int, int, error) {
+	return 0, 0, nil
+}
+func (m *memStore) GetRubberStampRisk(_ context.Context, _ int64) (float64, error) {
+	return 0, nil
+}
+func (m *memStore) GetManifestVersion(_ context.Context, _ int64) (int, string, time.Time, error) {
+	return 0, "", time.Time{}, nil
+}
+func (m *memStore) GetDecisionHistory(_ context.Context, _ int64, _, _, _ string, _ int, _ time.Time, _ string) ([]storage.CapabilityDecisionRow, bool, error) {
+	return nil, false, nil
+}
 func (m *memStore) Close() error { return nil }
 
 // --- helpers ---

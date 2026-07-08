@@ -131,6 +131,7 @@ func runServe(args []string) error {
 	importAPIHandler := server.NewImportHandler(store, baseURL)
 	runtimeVerifyHandler := server.NewRuntimeVerifyHandler()
 	complianceHandler := server.NewComplianceHandler(store, version, auditEmitter, rbacCache, fetchPerm, sessions)
+	auditGovAPIHandler := server.NewAuditGovernanceAPIHandler(store, version, rbacCache, fetchPerm, sessions)
 
 	// --- UI handlers ---
 	indexHandler := ui.NewIndexHandler(sessions, store)
@@ -163,6 +164,7 @@ func runServe(args []string) error {
 		Dashboard:     server.RequireAuthMiddleware(sessions, dashboardHandler),
 		RepoDashboard: server.RequireAuthMiddleware(sessions, repoDashboardHandler),
 		Audit:         server.RequireAuthMiddleware(sessions, auditPageHandler),
+		AuditGovAPI:   server.RequireAuthMiddleware(sessions, auditGovAPIHandler),
 		Graph:           server.RequireAuthMiddleware(sessions, graphHandler),
 		GraphMitigation: server.RequireAuthMiddleware(sessions, graphMitigationHandler),
 		APIGraph:        server.RequireAuthMiddleware(sessions, apiGraphHandler),

@@ -77,6 +77,15 @@ type Store interface {
 	GetConfirmedCapabilities(ctx context.Context, installationID int64, f ConfirmedCapabilityFilter) ([]ConfirmedCapability, error)
 	ListRepoNamesForInstallation(ctx context.Context, installationID int64) ([]string, error)
 
+	// Governance audit queries (used by /audit/:repo page)
+	GetReviewCoverage(ctx context.Context, repoID int64) (reviewed, total int, err error)
+	GetRubberStampRisk(ctx context.Context, repoID int64) (medianRate float64, err error)
+	GetManifestVersion(ctx context.Context, repoID int64) (version int, sha string, updatedAt time.Time, err error)
+	GetDecisionHistory(ctx context.Context, repoID int64,
+		developerFilter, categoryFilter, decisionFilter string,
+		limit int, cursorTime time.Time, cursorID string,
+	) (rows []CapabilityDecisionRow, hasMore bool, err error)
+
 	Close() error
 }
 
@@ -300,6 +309,20 @@ type ConfirmedCapability struct {
 	LocationFile string
 	ConfirmedBy  string
 	ConfirmedAt  time.Time
+}
+
+// CapabilityDecisionRow is one row in the governance audit timeline.
+type CapabilityDecisionRow struct {
+	DecisionID        string    // verification_decisions.id
+	DecidedAt         time.Time
+	CapabilityID      string
+	Category          string // e.g. "network_access"
+	Decision          string // "confirmed" or "reverted" (full word)
+	ReviewerEmail     string // GitHub login of the reviewer
+	JustificationFull string
+	ManifestVersion   int
+	PRNumber          int
+	ManifestDiffURL   string // GitHub URL to manifest/commit for this decision
 }
 
 // --- SQLiteStore ---
@@ -1395,4 +1418,169 @@ func (s *SQLiteStore) ListRepoNamesForInstallation(ctx context.Context, installa
 		names = append(names, name)
 	}
 	return names, rows.Err()
+}
+
+// --- Governance audit queries ---
+
+func (s *SQLiteStore) GetReviewCoverage(ctx context.Context, repoID int64) (reviewed, total int, err error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT
+			COALESCE((
+				SELECT COUNT(*)
+				FROM verification_decisions
+				WHERE scan_id IN (SELECT id FROM scan_results WHERE repo_id = ?)
+			), 0),
+			COALESCE((SELECT SUM(novel_count) FROM scan_results WHERE repo_id = ?), 0)
+	`, repoID, repoID)
+	err = row.Scan(&reviewed, &total)
+	return
+}
+
+func (s *SQLiteStore) GetRubberStampRisk(ctx context.Context, repoID int64) (medianRate float64, err error) {
+	sqlRows, err := s.db.QueryContext(ctx, `
+		SELECT
+			SUM(CASE WHEN decision = 'confirm' THEN 1.0 ELSE 0.0 END) / CAST(COUNT(*) AS REAL) AS rate
+		FROM verification_decisions
+		WHERE scan_id IN (SELECT id FROM scan_results WHERE repo_id = ?)
+		GROUP BY decided_by
+		HAVING COUNT(*) > 0
+	`, repoID)
+	if err != nil {
+		return 0, fmt.Errorf("storage: rubber stamp risk repo %d: %w", repoID, err)
+	}
+	defer sqlRows.Close()
+
+	var rates []float64
+	for sqlRows.Next() {
+		var r float64
+		if err := sqlRows.Scan(&r); err != nil {
+			continue
+		}
+		rates = append(rates, r)
+	}
+	if len(rates) == 0 {
+		return 0, nil
+	}
+	sort.Float64s(rates)
+	n := len(rates)
+	if n%2 == 0 {
+		medianRate = (rates[n/2-1] + rates[n/2]) / 2
+	} else {
+		medianRate = rates[n/2]
+	}
+	return medianRate, nil
+}
+
+func (s *SQLiteStore) GetManifestVersion(ctx context.Context, repoID int64) (version int, sha string, updatedAt time.Time, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM manifest_history WHERE repo_id = ?`, repoID,
+	).Scan(&version)
+	if err != nil {
+		return
+	}
+	if version == 0 {
+		return
+	}
+	var updatedAtStr string
+	scanErr := s.db.QueryRowContext(ctx, `
+		SELECT commit_sha, committed_at FROM manifest_history
+		WHERE repo_id = ? ORDER BY committed_at DESC LIMIT 1
+	`, repoID).Scan(&sha, &updatedAtStr)
+	if scanErr != nil && scanErr != sql.ErrNoRows {
+		err = scanErr
+		return
+	}
+	updatedAt, _ = time.Parse(time.RFC3339, updatedAtStr)
+	return
+}
+
+func (s *SQLiteStore) GetDecisionHistory(ctx context.Context, repoID int64,
+	developerFilter, categoryFilter, decisionFilter string,
+	limit int, cursorTime time.Time, cursorID string,
+) ([]CapabilityDecisionRow, bool, error) {
+	query := `
+		SELECT
+			vd.id,
+			vd.decided_at,
+			vd.capability_id,
+			COALESCE(json_extract(c.value, '$.category'), '') AS category,
+			vd.decision,
+			vd.decided_by,
+			COALESCE(vd.justification, ''),
+			sr.pr_number,
+			COALESCE(r.full_name, ''),
+			COALESCE(sr.commit_sha, '')
+		FROM verification_decisions vd
+		JOIN scan_results sr ON sr.id = vd.scan_id
+		JOIN repositories r ON r.id = sr.repo_id
+		LEFT JOIN json_each(sr.capabilities_json) AS c
+			ON json_extract(c.value, '$.id') = vd.capability_id
+		WHERE sr.repo_id = ?`
+
+	args := []interface{}{repoID}
+
+	if developerFilter != "" {
+		query += ` AND LOWER(vd.decided_by) = LOWER(?)`
+		args = append(args, developerFilter)
+	}
+	if categoryFilter != "" {
+		query += ` AND json_extract(c.value, '$.category') = ?`
+		args = append(args, categoryFilter)
+	}
+	if decisionFilter != "" {
+		// Normalize display values to DB values
+		dbDecision := decisionFilter
+		if decisionFilter == "confirmed" {
+			dbDecision = "confirm"
+		} else if decisionFilter == "reverted" {
+			dbDecision = "revert"
+		}
+		query += ` AND vd.decision = ?`
+		args = append(args, dbDecision)
+	}
+	if !cursorTime.IsZero() && cursorID != "" {
+		cursorTS := cursorTime.UTC().Format(time.RFC3339)
+		query += ` AND (vd.decided_at < ? OR (vd.decided_at = ? AND vd.id < ?))`
+		args = append(args, cursorTS, cursorTS, cursorID)
+	}
+	query += ` ORDER BY vd.decided_at DESC, vd.id DESC LIMIT ?`
+	args = append(args, limit+1)
+
+	sqlRows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, false, fmt.Errorf("storage: decision history repo %d: %w", repoID, err)
+	}
+	defer sqlRows.Close()
+
+	var rows []CapabilityDecisionRow
+	for sqlRows.Next() {
+		var row CapabilityDecisionRow
+		var decidedAtStr, fullName, commitSHA string
+		if err := sqlRows.Scan(
+			&row.DecisionID, &decidedAtStr, &row.CapabilityID, &row.Category,
+			&row.Decision, &row.ReviewerEmail, &row.JustificationFull,
+			&row.PRNumber, &fullName, &commitSHA,
+		); err != nil {
+			continue
+		}
+		row.DecidedAt, _ = time.Parse(time.RFC3339, decidedAtStr)
+		if row.Decision == "confirm" {
+			row.Decision = "confirmed"
+		} else if row.Decision == "revert" {
+			row.Decision = "reverted"
+		}
+		if fullName != "" && commitSHA != "" {
+			row.ManifestDiffURL = "https://github.com/" + fullName + "/commit/" + commitSHA
+		}
+		rows = append(rows, row)
+	}
+	if err := sqlRows.Err(); err != nil {
+		return nil, false, fmt.Errorf("storage: decision history scan: %w", err)
+	}
+
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	return rows, hasMore, nil
 }

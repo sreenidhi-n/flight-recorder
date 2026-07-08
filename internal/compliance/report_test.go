@@ -433,4 +433,16 @@ func (s *testStore) SetInstallationMeta(_ context.Context, _ int64, _ bool, _ ti
 func (s *testStore) GetInstallationSoloMode(_ context.Context, _ int64) (bool, error) {
 	return false, nil
 }
+func (s *testStore) GetReviewCoverage(_ context.Context, _ int64) (int, int, error) {
+	return 0, 0, nil
+}
+func (s *testStore) GetRubberStampRisk(_ context.Context, _ int64) (float64, error) {
+	return 0, nil
+}
+func (s *testStore) GetManifestVersion(_ context.Context, _ int64) (int, string, time.Time, error) {
+	return 0, "", time.Time{}, nil
+}
+func (s *testStore) GetDecisionHistory(_ context.Context, _ int64, _, _, _ string, _ int, _ time.Time, _ string) ([]storage.CapabilityDecisionRow, bool, error) {
+	return nil, false, nil
+}
 func (s *testStore) Close() error { return nil }
