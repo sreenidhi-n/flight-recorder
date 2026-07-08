@@ -131,3 +131,44 @@ type CommentUser struct {
 	Login string `json:"login"`
 	ID    int64  `json:"id"`
 }
+
+// CheckRunEvent is sent when a check run is created, completed, or re-requested.
+// TASS listens for action="rerequested" to re-run the full scan pipeline.
+type CheckRunEvent struct {
+	Action       string          `json:"action"`
+	CheckRun     CheckRunPayload `json:"check_run"`
+	Repository   Repository      `json:"repository"`
+	Installation *InstallationRef `json:"installation"`
+}
+
+// CheckRunPayload contains the fields TASS needs from the check_run object.
+type CheckRunPayload struct {
+	ID         int64              `json:"id"`
+	Name       string             `json:"name"`
+	HeadSHA    string             `json:"head_sha"`
+	PullRequests []CheckRunPR    `json:"pull_requests"`
+}
+
+// CheckRunPR links the check run back to a specific pull request.
+type CheckRunPR struct {
+	Number int    `json:"number"`
+	Head   Ref    `json:"head"`
+	Base   Ref    `json:"base"`
+}
+
+// CheckSuiteEvent is sent when a check suite is requested or completed.
+// TASS listens for action="requested" to trigger a fresh scan pipeline.
+type CheckSuiteEvent struct {
+	Action       string             `json:"action"`
+	CheckSuite   CheckSuitePayload  `json:"check_suite"`
+	Repository   Repository         `json:"repository"`
+	Installation *InstallationRef   `json:"installation"`
+}
+
+// CheckSuitePayload contains the fields TASS needs from the check_suite object.
+type CheckSuitePayload struct {
+	ID           int64          `json:"id"`
+	HeadBranch   string         `json:"head_branch"`
+	HeadSHA      string         `json:"head_sha"`
+	PullRequests []CheckRunPR   `json:"pull_requests"`
+}

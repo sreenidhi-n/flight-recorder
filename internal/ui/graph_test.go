@@ -615,13 +615,25 @@ func TestGraphPage_BlastRadiusEmpty(t *testing.T) {
 	}
 }
 
+// mockAdminPermCache returns a PermCache and PermFetcher that grant RoleAdmin
+// to every user on every repo. Used by API graph tests that exercise the
+// strict RBAC gate introduced in v0.2.1.
+func mockAdminPermCache() (*auth.PermCache, auth.PermFetcher) {
+	cache := auth.NewPermCache(5 * time.Minute)
+	fetcher := auth.PermFetcher(func(_ context.Context, _, _, _, _ string) (string, error) {
+		return "admin", nil
+	})
+	return cache, fetcher
+}
+
 // ---- Task 4: JSON API ----
 
 func TestApiGraph_JSON(t *testing.T) {
 	s := seedGraphDB(t)
-	h := ui.NewApiGraphHandler(s, nil, nil, nil)
+	cache, fetcher := mockAdminPermCache()
+	h := ui.NewApiGraphHandler(s, nil, cache, fetcher)
 
-	req := authedReq("GET", "/api/v1/graph")
+	req := authedReq("GET", "/api/v1/graph?installation_id=1")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
@@ -667,9 +679,10 @@ func TestApiGraph_JSON(t *testing.T) {
 
 func TestApiGraph_CategoryFilter_JSON(t *testing.T) {
 	s := seedGraphDB(t)
-	h := ui.NewApiGraphHandler(s, nil, nil, nil)
+	cache, fetcher := mockAdminPermCache()
+	h := ui.NewApiGraphHandler(s, nil, cache, fetcher)
 
-	req := authedReq("GET", "/api/v1/graph?category=database_operation")
+	req := authedReq("GET", "/api/v1/graph?installation_id=1&category=database_operation")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
@@ -691,10 +704,11 @@ func TestApiGraph_CategoryFilter_JSON(t *testing.T) {
 
 func TestApiGraph_Pagination_JSON(t *testing.T) {
 	s := seedGraphDB(t)
-	h := ui.NewApiGraphHandler(s, nil, nil, nil)
+	cache, fetcher := mockAdminPermCache()
+	h := ui.NewApiGraphHandler(s, nil, cache, fetcher)
 
 	// All 5 caps fit in the default page size of 50 → no cursor expected
-	req := authedReq("GET", "/api/v1/graph")
+	req := authedReq("GET", "/api/v1/graph?installation_id=1")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 

@@ -3,6 +3,8 @@ package mitigation
 import (
 	"bytes"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"path/filepath"
 	"strings"
 	"text/template"
@@ -179,6 +181,28 @@ func GenerateFuzzStub(cap contracts.Capability) string {
 		return fmt.Sprintf("// GenerateFuzzStub: template execute error: %v\n", err)
 	}
 	return buf.String()
+}
+
+// fallbackStub is returned when the generated stub fails Go syntax validation.
+// It prevents TASS from committing uncompilable code to a PR and breaking CI.
+const fallbackStub = `// TODO: TASS attempted to generate a fuzz stub here but encountered a parsing error.
+// Please add a fuzz harness manually for this capability.
+`
+
+// ValidateFuzzStub parses the generated stub source with go/parser and returns
+// (stub, nil) on success, or (fallbackStub, error) when the source is not
+// valid Go. Callers must use the returned string — never commit the raw output
+// of GenerateFuzzStub without passing it through this function first.
+func ValidateFuzzStub(stub string) (string, error) {
+	if stub == "" {
+		return stub, nil
+	}
+	fset := token.NewFileSet()
+	_, err := parser.ParseFile(fset, "fuzz_stub.go", stub, parser.AllErrors)
+	if err != nil {
+		return fallbackStub, fmt.Errorf("mitigation: fuzz stub syntax error: %w", err)
+	}
+	return stub, nil
 }
 
 // buildFuzzContext constructs a FuzzStubContext from a capability.

@@ -142,10 +142,54 @@ func Mul(a, b int) int { return a * b }
 	}
 }
 
-// TestASTScanner_SameMethodTwice_DistinctIDs verifies that two call sites of the
-// same method within one file get distinct capability IDs via the #N suffix.
-// This is the BP-1 fix: previously the second occurrence was silently dropped.
-func TestASTScanner_SameMethodTwice_DistinctIDs(t *testing.T) {
+// TestASTDeduplication is the BP-1/BP-3 canonical test: two http.Post calls
+// in different functions must yield ONE capability ID with TWO entries in Locations.
+// Previously the scanner emitted "#N" suffixed duplicate IDs, which caused
+// the manifest diff to mis-classify the second occurrence as a new capability.
+func TestASTDeduplication(t *testing.T) {
+	src := []byte(`package auth
+
+import "net/http"
+
+func AuthHandler() {
+	http.Post("https://api.example.com/login", "application/json", nil)
+	http.Post("https://api.example.com/refresh", "application/json", nil)
+}
+`)
+	s := scanner.NewASTScanner(buildHTTPRule(t))
+	caps, err := s.ScanBytes(src, "auth/handler.go", "go")
+	if err != nil {
+		t.Fatalf("ScanBytes: %v", err)
+	}
+
+	// Both calls are to http.Post → exactly ONE capability ID.
+	if len(caps) != 1 {
+		t.Fatalf("got %d capabilities, want 1 (BP-1: same method must merge)", len(caps))
+	}
+
+	c := caps[0]
+	if c.ID != "ast:go:net/http:client:Post" {
+		t.Errorf("ID: got %q, want %q", c.ID, "ast:go:net/http:client:Post")
+	}
+
+	// The secondary call site must be recorded in Locations (BP-3).
+	if len(c.Locations) != 1 {
+		t.Fatalf("Locations: got %d entries, want 1 (the 2nd call site)", len(c.Locations))
+	}
+
+	// Both locations must point to the same file.
+	if c.Location.File != "auth/handler.go" {
+		t.Errorf("Location.File: %q", c.Location.File)
+	}
+	if c.Locations[0].File != "auth/handler.go" {
+		t.Errorf("Locations[0].File: %q", c.Locations[0].File)
+	}
+}
+
+// TestASTScanner_SameMethodTwiceMergesLocations verifies that two calls to the
+// same method in different functions produce one capability with two locations.
+// This replaces the old "#N suffix" behavior (BP-1 fix).
+func TestASTScanner_SameMethodTwiceMergesLocations(t *testing.T) {
 	src := []byte(`package main
 
 import "net/http"
@@ -158,24 +202,22 @@ func fetchB() { http.Get("https://b.example.com") }
 	if err != nil {
 		t.Fatalf("ScanBytes: %v", err)
 	}
-	// Two call sites to http.Get → two distinct IDs: plain + #2 suffix.
-	if len(caps) != 2 {
-		t.Fatalf("got %d capabilities, want 2 (distinct IDs per call site)", len(caps))
+	// Two call sites to http.Get → ONE capability with primary Location + one Locations entry.
+	if len(caps) != 1 {
+		t.Fatalf("got %d capabilities, want 1 (BP-1: deduplicated)", len(caps))
 	}
-	ids := map[string]bool{}
-	for _, c := range caps {
-		ids[c.ID] = true
+	if caps[0].ID != "ast:go:net/http:client:Get" {
+		t.Errorf("ID: got %q, want ast:go:net/http:client:Get", caps[0].ID)
 	}
-	if !ids["ast:go:net/http:client:Get"] {
-		t.Error("missing first occurrence ID ast:go:net/http:client:Get")
-	}
-	if !ids["ast:go:net/http:client:Get#2"] {
-		t.Error("missing second occurrence ID ast:go:net/http:client:Get#2")
+	// Second call site recorded in Locations.
+	if len(caps[0].Locations) != 1 {
+		t.Errorf("Locations: got %d entries, want 1", len(caps[0].Locations))
 	}
 }
 
-// TestASTScanner_ThreeSameMethod verifies the #N suffix increments correctly.
-func TestASTScanner_ThreeSameMethod(t *testing.T) {
+// TestASTScanner_ThreeSameMethodMergesLocations verifies Location accumulation
+// for three occurrences of the same method.
+func TestASTScanner_ThreeSameMethodMergesLocations(t *testing.T) {
 	src := []byte(`package main
 
 import "net/http"
@@ -189,21 +231,16 @@ func c() { http.Post("https://c.example.com", "application/json", nil) }
 	if err != nil {
 		t.Fatalf("ScanBytes: %v", err)
 	}
-	if len(caps) != 3 {
-		t.Fatalf("got %d capabilities, want 3", len(caps))
+	// Three http.Post calls → ONE capability, three total locations.
+	if len(caps) != 1 {
+		t.Fatalf("got %d capabilities, want 1 (BP-1: all occurrences merged)", len(caps))
 	}
-	ids := map[string]bool{}
-	for _, c := range caps {
-		ids[c.ID] = true
+	if caps[0].ID != "ast:go:net/http:client:Post" {
+		t.Errorf("ID: got %q", caps[0].ID)
 	}
-	for _, want := range []string{
-		"ast:go:net/http:client:Post",
-		"ast:go:net/http:client:Post#2",
-		"ast:go:net/http:client:Post#3",
-	} {
-		if !ids[want] {
-			t.Errorf("missing expected ID %q; got IDs: %v", want, ids)
-		}
+	// Primary location + 2 additional = 2 entries in Locations slice.
+	if len(caps[0].Locations) != 2 {
+		t.Errorf("Locations: got %d entries, want 2 (2nd and 3rd call sites)", len(caps[0].Locations))
 	}
 }
 

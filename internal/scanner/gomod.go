@@ -31,17 +31,18 @@ func (p *GoModParser) ParseBytes(content []byte) ([]contracts.Capability, error)
 
 	var caps []contracts.Capability
 	for _, req := range f.Require {
-		if req.Indirect {
-			// Indirect dependencies are transitive — they weren't explicitly
-			// chosen by the developer, so we skip them for now.
-			// Future: make this configurable via a manifest flag.
-			continue
-		}
-
 		id := capabilityID(req.Mod.Path)
 		evidence := fmt.Sprintf("require %s %s", req.Mod.Path, req.Mod.Version)
 		if repl, ok := replaced[req.Mod.Path]; ok {
 			evidence += fmt.Sprintf(" (replaced by %s)", repl)
+		}
+
+		confidence := 1.0
+		if req.Indirect {
+			// AP-4 fix: emit indirect (transitive) dependencies with reduced confidence
+			// and a note so reviewers know they were not explicitly chosen.
+			confidence = 0.70
+			evidence += " // indirect dependency"
 		}
 
 		caps = append(caps, contracts.Capability{
@@ -50,7 +51,7 @@ func (p *GoModParser) ParseBytes(content []byte) ([]contracts.Capability, error)
 			Category:    contracts.CatExternalDep,
 			Source:      contracts.LayerDependency,
 			Location:    contracts.CodeLocation{File: "go.mod"},
-			Confidence:  1.0,
+			Confidence:  confidence,
 			RawEvidence: evidence,
 		})
 	}

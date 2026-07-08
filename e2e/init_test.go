@@ -95,18 +95,18 @@ require (
 		t.Fatalf("load manifest: %v", err)
 	}
 
-	// Should have exactly 3 direct deps (indirect skipped)
-	if len(m.Capabilities) != 3 {
-		t.Errorf("capabilities: got %d, want 3 (indirect should be skipped)", len(m.Capabilities))
+	// AP-4 fix: indirect deps are now emitted (Confidence: 0.70), so we expect 4.
+	if len(m.Capabilities) != 4 {
+		t.Errorf("capabilities: got %d, want 4 (3 direct + 1 indirect per AP-4 fix)", len(m.Capabilities))
 		for _, c := range m.Capabilities {
-			t.Logf("  - %s", c.ID)
+			t.Logf("  - %s (confidence=%.2f)", c.ID, c.Confidence)
 		}
 	}
 
 	// Verify expected IDs
-	ids := map[string]bool{}
+	capsByID := map[string]manifest.ManifestEntry{}
 	for _, c := range m.Capabilities {
-		ids[c.ID] = true
+		capsByID[c.ID] = c
 	}
 	expected := []string{
 		"dep:go:github.com/stripe/stripe-go/v76",
@@ -114,13 +114,13 @@ require (
 		"dep:go:gopkg.in/yaml.v3",
 	}
 	for _, id := range expected {
-		if !ids[id] {
+		if _, ok := capsByID[id]; !ok {
 			t.Errorf("expected capability %q not found in manifest", id)
 		}
 	}
-	// Indirect should NOT be present
-	if ids["dep:go:golang.org/x/sys"] {
-		t.Error("indirect dep golang.org/x/sys should not appear in manifest")
+	// Indirect dep SHOULD now appear (AP-4 fix).
+	if _, ok := capsByID["dep:go:golang.org/x/sys"]; !ok {
+		t.Error("indirect dep golang.org/x/sys should now appear in manifest (AP-4 fix)")
 	}
 
 	// All entries should be auto_detected
@@ -130,9 +130,9 @@ require (
 		}
 	}
 
-	// Verify output message mentions capability count
-	if !strings.Contains(output, "Found 3 capabilities") {
-		t.Errorf("output should say 'Found 3 capabilities', got:\n%s", output)
+	// Verify output message mentions capability count (4 now, including indirect)
+	if !strings.Contains(output, "Found 4 capabilities") {
+		t.Errorf("output should say 'Found 4 capabilities', got:\n%s", output)
 	}
 }
 

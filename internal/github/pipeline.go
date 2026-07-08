@@ -165,17 +165,32 @@ func (p *Pipeline) Run(ctx context.Context, req ScanRequest) {
 
 	// --- 7c. Fetch tass.contract.yaml from base branch (optional) ---
 	// Fetched from BaseSHA so the contract cannot be bypassed by updating it
-	// in the same PR as the capability being blocked.
-	var activeContract *contract.Contract
+	// in the same PR as the capability being blocked (AP-8).
+	var localContract *contract.Contract
 	if contractBytes, cerr := p.app.FetchFileContent(
 		ctx, token, owner, repo, "tass.contract.yaml", req.BaseSHA); cerr == nil && contractBytes != nil {
-		if activeContract, cerr = contract.Load(contractBytes); cerr != nil {
-			log.Warn("pipeline: could not parse tass.contract.yaml, contract check skipped", "error", cerr)
-			activeContract = nil
+		if localContract, cerr = contract.Load(contractBytes); cerr != nil {
+			log.Warn("pipeline: could not parse tass.contract.yaml, local contract skipped", "error", cerr)
+			localContract = nil
 		} else {
-			log.Info("pipeline: loaded tass.contract.yaml", "service", activeContract.Service)
+			log.Info("pipeline: loaded tass.contract.yaml", "service", localContract.Service)
 		}
 	}
+
+	// --- 7d. Fetch org-level global contract from .github repo (optional) ---
+	// Global contract takes precedence when merged (enterprise enforcement).
+	// Fetch from base SHA of the same ref — the .github repo doesn't have PR branches.
+	var globalContract *contract.Contract
+	if globalBytes, gerr := p.app.FetchFileContent(
+		ctx, token, owner, ".github", ".github/tass-global-contract.yaml", req.BaseSHA); gerr == nil && globalBytes != nil {
+		if globalContract, gerr = contract.Load(globalBytes); gerr != nil {
+			log.Warn("pipeline: could not parse .github/tass-global-contract.yaml, global contract skipped", "error", gerr)
+		} else {
+			log.Info("pipeline: loaded global contract from .github repo")
+		}
+	}
+	// Merge: global rules override local. Nil-safe — returns non-nil side unchanged.
+	activeContract := contract.Merge(globalContract, localContract)
 
 	// --- 8. Run scanner ---
 	capSet, err := p.sc.ScanRemote(headFiles, baseDeps, tassIgnoreContent)
@@ -320,6 +335,11 @@ func (p *Pipeline) Run(ctx context.Context, req ScanRequest) {
 	if err := p.store.SaveScan(ctx, scanResult); err != nil {
 		log.Error("pipeline: save scan result", "error", err)
 		return
+	}
+
+	// Record first-scan timestamp (no-op if already set).
+	if err := p.store.SetFirstScanAt(ctx, req.InstallationID, time.Now().UTC()); err != nil {
+		log.Warn("pipeline: set first scan at", "error", err)
 	}
 
 	log.Info("pipeline: complete",

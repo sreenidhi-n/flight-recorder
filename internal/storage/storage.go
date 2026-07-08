@@ -86,7 +86,20 @@ type Store interface {
 		limit int, cursorTime time.Time, cursorID string,
 	) (rows []CapabilityDecisionRow, hasMore bool, err error)
 
+	// Onboarding state — tracks installation lifecycle timestamps
+	SetFirstScanAt(ctx context.Context, installationID int64, t time.Time) error
+	SetColdStartNudgeSentAt(ctx context.Context, installationID int64, t time.Time) error
+	GetOnboardingState(ctx context.Context, installationID int64) (OnboardingState, error)
+
 	Close() error
+}
+
+// OnboardingState holds the lifecycle timestamps for an installation.
+// All fields are nil when the corresponding event has not yet occurred.
+type OnboardingState struct {
+	InstalledAt *time.Time
+	FirstScanAt *time.Time
+	NudgeSentAt *time.Time
 }
 
 // --- Domain types ---
@@ -1583,4 +1596,62 @@ func (s *SQLiteStore) GetDecisionHistory(ctx context.Context, repoID int64,
 		rows = rows[:limit]
 	}
 	return rows, hasMore, nil
+}
+
+// --- Onboarding state ---
+
+// SetFirstScanAt records the time of the first successful scan for an installation.
+// It is a no-op if first_scan_at is already set (COALESCE preserves the original value).
+func (s *SQLiteStore) SetFirstScanAt(ctx context.Context, installationID int64, t time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE installations
+		SET first_scan_at = COALESCE(first_scan_at, ?)
+		WHERE id = ?
+	`, t.UTC().Format(time.RFC3339), installationID)
+	if err != nil {
+		return fmt.Errorf("storage: set first scan at %d: %w", installationID, err)
+	}
+	return nil
+}
+
+// SetColdStartNudgeSentAt records when the cold-start nudge email was sent.
+func (s *SQLiteStore) SetColdStartNudgeSentAt(ctx context.Context, installationID int64, t time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE installations
+		SET cold_start_nudge_sent_at = ?
+		WHERE id = ?
+	`, t.UTC().Format(time.RFC3339), installationID)
+	if err != nil {
+		return fmt.Errorf("storage: set cold start nudge sent at %d: %w", installationID, err)
+	}
+	return nil
+}
+
+// GetOnboardingState returns the lifecycle timestamps for an installation.
+func (s *SQLiteStore) GetOnboardingState(ctx context.Context, installationID int64) (OnboardingState, error) {
+	var installedAtStr, firstScanAtStr, nudgeSentAtStr sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+		SELECT installed_at, first_scan_at, cold_start_nudge_sent_at
+		FROM installations WHERE id = ?
+	`, installationID).Scan(&installedAtStr, &firstScanAtStr, &nudgeSentAtStr)
+	if err == sql.ErrNoRows {
+		return OnboardingState{}, nil
+	}
+	if err != nil {
+		return OnboardingState{}, fmt.Errorf("storage: get onboarding state %d: %w", installationID, err)
+	}
+	state := OnboardingState{}
+	if installedAtStr.Valid && installedAtStr.String != "" {
+		t, _ := time.Parse(time.RFC3339, installedAtStr.String)
+		state.InstalledAt = &t
+	}
+	if firstScanAtStr.Valid && firstScanAtStr.String != "" {
+		t, _ := time.Parse(time.RFC3339, firstScanAtStr.String)
+		state.FirstScanAt = &t
+	}
+	if nudgeSentAtStr.Valid && nudgeSentAtStr.String != "" {
+		t, _ := time.Parse(time.RFC3339, nudgeSentAtStr.String)
+		state.NudgeSentAt = &t
+	}
+	return state, nil
 }

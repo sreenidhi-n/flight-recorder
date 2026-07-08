@@ -22,8 +22,12 @@ type OAuthConfig struct {
 
 // OAuthHandler implements the GitHub OAuth 2.0 authorization code flow.
 type OAuthHandler struct {
-	cfg   OAuthConfig
-	store *SessionStore
+	cfg     OAuthConfig
+	store   *SessionStore
+	// OnLogin is called in a background goroutine after every successful login.
+	// login is the GitHub username; email is the primary verified email (may be empty);
+	// token is the OAuth access token. Safe to leave nil.
+	OnLogin func(login, email, token string)
 }
 
 // NewOAuthHandler creates an OAuthHandler.
@@ -95,6 +99,14 @@ func (h *OAuthHandler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("oauth: authenticated", "login", user.Login)
+
+	if h.OnLogin != nil {
+		email, _ := h.fetchUserEmail(r.Context(), token)
+		onLogin := h.OnLogin
+		login := user.Login
+		go onLogin(login, email, token)
+	}
+
 	http.Redirect(w, r, returnTo, http.StatusFound)
 }
 
@@ -146,6 +158,39 @@ func (h *OAuthHandler) exchangeCode(ctx context.Context, code string) (string, e
 		return "", fmt.Errorf("oauth: github error %s: %s", result.Error, result.ErrorDesc)
 	}
 	return result.AccessToken, nil
+}
+
+// fetchUserEmail returns the primary verified email for the authenticated user.
+// Returns an empty string (no error) when no verified primary email is found.
+func (h *OAuthHandler) fetchUserEmail(ctx context.Context, token string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		"https://api.github.com/user/emails", nil)
+	if err != nil {
+		return "", fmt.Errorf("oauth: build emails request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github.v3+json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("oauth: fetch emails: %w", err)
+	}
+	defer resp.Body.Close()
+
+	var emails []struct {
+		Email    string `json:"email"`
+		Primary  bool   `json:"primary"`
+		Verified bool   `json:"verified"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&emails); err != nil {
+		return "", fmt.Errorf("oauth: decode emails: %w", err)
+	}
+	for _, e := range emails {
+		if e.Primary && e.Verified {
+			return e.Email, nil
+		}
+	}
+	return "", nil
 }
 
 func (h *OAuthHandler) fetchUser(ctx context.Context, token string) (*githubUser, error) {

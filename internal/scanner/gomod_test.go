@@ -65,8 +65,9 @@ require (
 	}
 }
 
-// TestGoModParser_IndirectSkipped verifies that indirect deps are skipped.
-func TestGoModParser_IndirectSkipped(t *testing.T) {
+// TestIndirectDependency verifies that indirect (transitive) deps are parsed
+// and emitted with Confidence: 0.70 and a note in RawEvidence (AP-4 fix).
+func TestIndirectDependency(t *testing.T) {
 	content := []byte(`module github.com/example/myapp
 
 go 1.22
@@ -82,11 +83,37 @@ require (
 		t.Fatalf("ParseBytes: %v", err)
 	}
 
-	if len(caps) != 1 {
-		t.Errorf("got %d capabilities, want 1 (indirect should be skipped)", len(caps))
+	// Both direct and indirect deps should now be emitted.
+	if len(caps) != 2 {
+		t.Fatalf("got %d capabilities, want 2 (indirect must now be included)", len(caps))
 	}
-	if caps[0].ID != "dep:go:github.com/stripe/stripe-go/v76" {
-		t.Errorf("unexpected ID: %q", caps[0].ID)
+
+	// Find direct and indirect caps.
+	var direct, indirect *contracts.Capability
+	for i := range caps {
+		if caps[i].ID == "dep:go:github.com/stripe/stripe-go/v76" {
+			direct = &caps[i]
+		}
+		if caps[i].ID == "dep:go:golang.org/x/sys" {
+			indirect = &caps[i]
+		}
+	}
+
+	if direct == nil {
+		t.Fatal("missing direct dependency dep:go:github.com/stripe/stripe-go/v76")
+	}
+	if direct.Confidence != 1.0 {
+		t.Errorf("direct dep confidence: got %f, want 1.0", direct.Confidence)
+	}
+
+	if indirect == nil {
+		t.Fatal("missing indirect dependency dep:go:golang.org/x/sys")
+	}
+	if indirect.Confidence != 0.70 {
+		t.Errorf("indirect dep confidence: got %f, want 0.70", indirect.Confidence)
+	}
+	if !strings.Contains(indirect.RawEvidence, "indirect") {
+		t.Errorf("indirect dep RawEvidence should contain 'indirect', got: %q", indirect.RawEvidence)
 	}
 }
 

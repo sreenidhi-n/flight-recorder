@@ -142,6 +142,13 @@ func (m *serverMemStore) GetManifestVersion(_ context.Context, _ int64) (int, st
 func (m *serverMemStore) GetDecisionHistory(_ context.Context, _ int64, _, _, _ string, _ int, _ time.Time, _ string) ([]storage.CapabilityDecisionRow, bool, error) {
 	return nil, false, nil
 }
+func (m *serverMemStore) SetFirstScanAt(_ context.Context, _ int64, _ time.Time) error { return nil }
+func (m *serverMemStore) SetColdStartNudgeSentAt(_ context.Context, _ int64, _ time.Time) error {
+	return nil
+}
+func (m *serverMemStore) GetOnboardingState(_ context.Context, _ int64) (storage.OnboardingState, error) {
+	return storage.OnboardingState{}, nil
+}
 func (m *serverMemStore) Close() error { return nil }
 
 // --- helpers ---

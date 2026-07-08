@@ -94,12 +94,13 @@ func (s *ASTScanner) ScanBytes(content []byte, filename, lang string) ([]contrac
 	defer tree.Close()
 
 	root := tree.RootNode()
+	// capsByID tracks capabilities already emitted in this scan, keyed by base ID.
+	// BP-1 fix: instead of emitting duplicate capabilities with a "#N" suffix,
+	// we merge all call-site locations into the Locations slice of the first
+	// occurrence. This preserves a single reviewable ID per capability type while
+	// recording every location where it was detected.
+	capsByID := make(map[string]int) // base ID → index in caps slice
 	var caps []contracts.Capability
-	// seenCount tracks how many times each base capability ID has appeared in
-	// this file. The first occurrence keeps the plain ID; subsequent occurrences
-	// get a "#N" positional suffix so that two http.Post calls in the same file
-	// produce distinct, independently-reviewable capability IDs.
-	seenCount := make(map[string]int)
 
 	for _, rule := range langRules {
 		cursor := sitter.NewQueryCursor()
@@ -125,11 +126,6 @@ func (s *ASTScanner) ScanBytes(content []byte, filename, lang string) ([]contrac
 			}
 
 			baseID := fmt.Sprintf("ast:%s:%s:%s", lang, rule.Meta.CapID, symbol)
-			seenCount[baseID]++
-			capID := baseID
-			if seenCount[baseID] > 1 {
-				capID = fmt.Sprintf("%s#%d", baseID, seenCount[baseID])
-			}
 
 			// Use the symbol capture node's position for the location.
 			symbolNode := captureNode(match.Captures, rule.Meta.SymbolCapture, rule.Query)
@@ -144,15 +140,23 @@ func (s *ASTScanner) ScanBytes(content []byte, filename, lang string) ([]contrac
 				}
 			}
 
-			caps = append(caps, contracts.Capability{
-				ID:          capID,
-				Name:        fmt.Sprintf("%s (%s)", rule.Meta.Name, symbol),
-				Category:    rule.Meta.Category,
-				Source:      contracts.LayerAST,
-				Location:    loc,
-				Confidence:  rule.Meta.Confidence,
-				RawEvidence: rawEvidence,
-			})
+			if idx, seen := capsByID[baseID]; seen {
+				// BP-1/BP-3: merge additional call-site into the existing capability's
+				// Locations slice rather than creating a new capability with a "#N" suffix.
+				caps[idx].Locations = append(caps[idx].Locations, loc)
+			} else {
+				// First occurrence: record and emit a new capability.
+				capsByID[baseID] = len(caps)
+				caps = append(caps, contracts.Capability{
+					ID:          baseID,
+					Name:        fmt.Sprintf("%s (%s)", rule.Meta.Name, symbol),
+					Category:    rule.Meta.Category,
+					Source:      contracts.LayerAST,
+					Location:    loc,
+					Confidence:  rule.Meta.Confidence,
+					RawEvidence: rawEvidence,
+				})
+			}
 		}
 	}
 

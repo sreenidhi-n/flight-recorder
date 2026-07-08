@@ -13,6 +13,7 @@ import (
 
 	"github.com/tass-security/tass/internal/auth"
 	gh "github.com/tass-security/tass/internal/github"
+	"github.com/tass-security/tass/internal/notifications"
 	"github.com/tass-security/tass/internal/scanner"
 	"github.com/tass-security/tass/internal/server"
 	"github.com/tass-security/tass/internal/storage"
@@ -99,6 +100,28 @@ func runServe(args []string) error {
 		ClientSecret: cfg.ClientSecret,
 		BaseURL:      baseURL,
 	}, sessions)
+
+	// Cold-start nudge: fire once per installation after first login when no scan has run yet.
+	nudgeDashboardURL := baseURL + "/dashboard"
+	oauthHandler.OnLogin = func(login, email, token string) {
+		inst, err := store.GetInstallationByLogin(context.Background(), login)
+		if err != nil || inst == nil {
+			return
+		}
+		state, err := store.GetOnboardingState(context.Background(), inst.ID)
+		if err != nil || state.FirstScanAt != nil || state.NudgeSentAt != nil {
+			return
+		}
+		smtpCfg := notifications.SMTPConfigFromEnv()
+		if !smtpCfg.Configured() {
+			return
+		}
+		if err := notifications.SendColdStartNudge(smtpCfg, login, email, nudgeDashboardURL); err != nil {
+			slog.Warn("serve: cold-start nudge failed", "login", login, "error", err)
+			return
+		}
+		_ = store.SetColdStartNudgeSentAt(context.Background(), inst.ID, time.Now().UTC())
+	}
 	rbacCache := auth.NewPermCache(5 * time.Minute)
 	fetchPerm := auth.PermFetcher(func(ctx context.Context, token, owner, repo, login string) (string, error) {
 		return app.GetCollaboratorPermission(ctx, token, owner, repo, login)
@@ -106,7 +129,7 @@ func runServe(args []string) error {
 
 	// --- Pipeline + Webhook handler ---
 	pipeline := gh.NewPipeline(app, sc, store, baseURL)
-	firstRun := gh.NewFirstRunPipeline(app, sc, store)
+	firstRun := gh.NewFirstRunPipeline(app, sc, store, baseURL)
 
 	// --- Verification decision engine ---
 	verifier := gh.NewVerifier(app, store, baseURL)

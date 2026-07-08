@@ -445,4 +445,11 @@ func (s *testStore) GetManifestVersion(_ context.Context, _ int64) (int, string,
 func (s *testStore) GetDecisionHistory(_ context.Context, _ int64, _, _, _ string, _ int, _ time.Time, _ string) ([]storage.CapabilityDecisionRow, bool, error) {
 	return nil, false, nil
 }
+func (s *testStore) SetFirstScanAt(_ context.Context, _ int64, _ time.Time) error { return nil }
+func (s *testStore) SetColdStartNudgeSentAt(_ context.Context, _ int64, _ time.Time) error {
+	return nil
+}
+func (s *testStore) GetOnboardingState(_ context.Context, _ int64) (storage.OnboardingState, error) {
+	return storage.OnboardingState{}, nil
+}
 func (s *testStore) Close() error { return nil }
