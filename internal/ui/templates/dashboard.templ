@@ -34,6 +34,12 @@ templ Dashboard(d DashboardData) {
 			<div>
 				<h2>Dashboard</h2>
 				<p>{ d.OrgName } · capability tracking overview</p>
+				if len(d.RecentScans) > 0 {
+					<div class="sync-row">
+						<span class="sync-meta">Synced { syncAge(d.RecentScans[0].ScannedAt) } ago</span>
+						<a href="#" hx-post="/api/force-sync" hx-swap="none" class="force-sync-link">Force Sync</a>
+					</div>
+				}
 			</div>
 			<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
 				<a href="/graph"
@@ -125,7 +131,11 @@ templ Dashboard(d DashboardData) {
 		}
 
 		if d.Stats != nil && len(d.Stats.ByDeveloper) > 0 {
-			<div class="section-title">Developer override rates</div>
+			if d.SoloMode {
+				<div class="section-label">Your Review History</div>
+			} else {
+				<div class="section-label">Developer Override Rates</div>
+			}
 			<div class="table-wrap">
 				<table>
 					<thead>
@@ -133,7 +143,7 @@ templ Dashboard(d DashboardData) {
 							<th>Developer</th>
 							<th>Confirms</th>
 							<th>Reverts</th>
-							<th>Override rate</th>
+							<th>Status</th>
 						</tr>
 					</thead>
 					<tbody>
@@ -142,9 +152,7 @@ templ Dashboard(d DashboardData) {
 								<td>{ "@" + login }</td>
 								<td>{ fmt.Sprintf("%d", ds.ConfirmCount) }</td>
 								<td>{ fmt.Sprintf("%d", ds.RevertCount) }</td>
-								<td class={ rateClass(ds.RevertCount, ds.ConfirmCount+ds.RevertCount) }>
-									{ revertRate(ds.RevertCount, ds.ConfirmCount+ds.RevertCount) }%
-								</td>
+								<td>@overrideStatusBadge(overrideStatus(ds.ConfirmCount, ds.RevertCount))</td>
 							</tr>
 						}
 					</tbody>
@@ -192,6 +200,18 @@ templ Dashboard(d DashboardData) {
 				</table>
 			</div>
 		}
+	}
+}
+
+// overrideStatusBadge renders the CRIT_ANOMALY / WARNING / NORMAL badge.
+templ overrideStatusBadge(status string) {
+	switch status {
+	case "CRIT_ANOMALY":
+		<span class="override-badge override-crit">CRIT</span>
+	case "WARNING":
+		<span class="override-badge override-warn">WARN</span>
+	default:
+		<span class="override-badge override-normal">NORMAL</span>
 	}
 }
 
@@ -370,25 +390,39 @@ func confirmRateStyle(confirms, total int) string {
 	}
 }
 
-func revertRate(reverts, total int) string {
-	if total == 0 {
-		return "0"
+// overrideStatus returns CRIT_ANOMALY, WARNING, or NORMAL based on confirm/revert counts.
+// Key invariant: a high revert rate always returns NORMAL — frequent reverts = correct behaviour.
+func overrideStatus(confirmed, reverted int) string {
+	total := confirmed + reverted
+	if total < 5 {
+		return "NORMAL"
 	}
-	return fmt.Sprintf("%d", reverts*100/total)
+	confirmRate := float64(confirmed) / float64(total)
+	if confirmRate > 0.85 && reverted == 0 {
+		return "CRIT_ANOMALY"
+	}
+	if confirmRate > 0.65 && reverted < 3 {
+		return "WARNING"
+	}
+	return "NORMAL"
 }
 
-func rateClass(reverts, total int) string {
-	if total == 0 {
-		return "rate-ok"
-	}
-	pct := reverts * 100 / total
+// syncAge returns a compact age string (without "ago") for the sync-meta row.
+func syncAge(t time.Time) string {
+	since := time.Since(t)
 	switch {
-	case pct < 30:
-		return "rate-ok"
-	case pct < 50:
-		return "rate-warn"
+	case since < 2*time.Minute:
+		return "moments"
+	case since < time.Hour:
+		return fmt.Sprintf("%d minutes", int(since.Minutes()))
+	case since < 2*time.Hour:
+		return "1 hour"
+	case since < 24*time.Hour:
+		return fmt.Sprintf("%d hours", int(since.Hours()))
+	case since < 48*time.Hour:
+		return "1 day"
 	default:
-		return "rate-bad"
+		return fmt.Sprintf("%d days", int(since.Hours()/24))
 	}
 }
 

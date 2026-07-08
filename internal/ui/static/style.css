@@ -181,7 +181,16 @@ a:hover { text-decoration: underline; }
   padding-top: 4px;
 }
 
-/* Category badges */
+/* ── Night Nurse Design Invariants (v0.2.1) ─────────────────────
+ * ENFORCED: box-shadow: none — zero drop shadows anywhere.
+ * ENFORCED: Hierarchy via 0.5px borders only.
+ * ENFORCED: Palette monochromatic (slate-on-offwhite).
+ * ENFORCED: Badge hex codes are canonical — do not change.
+ *   Dependency=#7c3aed  Network=#2563eb  Database=#d97706
+ *   Filesystem=#16a34a  Privilege=#dc2626
+ * ─────────────────────────────────────────────────────────────── */
+
+/* Category badges — exact hex codes per Night Nurse spec. */
 .cap-badge {
   display:        inline-flex;
   align-items:    center;
@@ -193,15 +202,22 @@ a:hover { text-decoration: underline; }
   padding:        3px 10px;
   border-radius:  20px;
   margin-bottom:  8px;
+  box-shadow:     none;
 }
-.cap-badge.dep  { background: var(--purple-bg); color: var(--purple-fg); }
-.cap-badge.net  { background: var(--accent-bg); color: var(--accent-fg); }
-.cap-badge.db   { background: var(--orange-bg); color: var(--orange-fg); }
-.cap-badge.fs   { background: var(--green-bg);  color: var(--green-fg);  }
-.cap-badge.priv { background: var(--red-bg);    color: var(--red-fg);    }
-.cap-badge.llm  { background: #E6F4F1;          color: #0E6655;          }
+/* Light mode: muted tint bg + canonical accent text */
+.cap-badge.dep  { background: #f3eeff; color: #7c3aed; }
+.cap-badge.net  { background: #eff6ff; color: #2563eb; }
+.cap-badge.db   { background: #fffbeb; color: #d97706; }
+.cap-badge.fs   { background: #f0fdf4; color: #16a34a; }
+.cap-badge.priv { background: #fff1f2; color: #dc2626; }
+.cap-badge.llm  { background: #E6F4F1; color: #0E6655; }
 @media (prefers-color-scheme: dark) {
-  .cap-badge.llm { background: #0B3A33; color: #7EDDD0; }
+  .cap-badge.dep  { background: #2e1065; color: #c4b5fd; }
+  .cap-badge.net  { background: #1e3a5f; color: #93c5fd; }
+  .cap-badge.db   { background: #451a03; color: #fcd34d; }
+  .cap-badge.fs   { background: #052e16; color: #86efac; }
+  .cap-badge.priv { background: #450a0a; color: #fca5a5; }
+  .cap-badge.llm  { background: #0B3A33; color: #7EDDD0; }
 }
 
 .cap-name {
@@ -384,3 +400,76 @@ td a           { color: var(--accent); }
   border-top:    0.5px solid var(--border);
   margin-top:    32px;
 }
+
+/* ── Sync meta (dashboard header) ───────────────────────────── */
+.sync-row {
+  display:     flex;
+  align-items: center;
+  gap:         8px;
+  margin-top:  4px;
+}
+.sync-meta { font-size: 11px; color: #94A3B8; }
+.force-sync-link { font-size: 11px; color: #94A3B8; text-decoration: none; }
+.force-sync-link:hover { text-decoration: underline; }
+
+/* ── Section label — 10px uppercase variant ─────────────────── */
+.section-label {
+  font-size:      10px;
+  font-weight:    500;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color:          #64748B;
+  margin-bottom:  12px;
+}
+
+/* ── Override rate status badges ─────────────────────────────── */
+.override-badge {
+  display:        inline-block;
+  font-size:      10px;
+  font-weight:    500;
+  letter-spacing: 0.04em;
+  padding:        2px 6px;
+  border-radius:  4px;
+  background:     #FFFFFF;
+  border:         1px solid;
+}
+.override-crit   { color: #DC2626; border-color: #DC2626; }
+.override-warn   { color: #D97706; border-color: #D97706; }
+.override-normal { color: #64748B; border-color: #E2E8F0; }
+
+/* ── Escalate link (capability feed) ────────────────────────── */
+.escalate-link { font-size: 11px; color: #64748B; text-decoration: none; }
+.escalate-link:hover { text-decoration: underline; }
+
+/* ── Justification block ─────────────────────────────────────── */
+.justification-block {
+  border-left:  2px solid #E2E8F0;
+  padding-left: 8px;
+  font-size:    12px;
+  color:        #475569;
+  margin:       8px 0;
+}
+
+/* ── Collapsible code evidence ───────────────────────────────── */
+.evidence-details { margin-top: 8px; }
+.evidence-summary {
+  font-size:   11px;
+  color:       #64748B;
+  cursor:      pointer;
+  list-style:  none;
+  user-select: none;
+}
+.evidence-summary::-webkit-details-marker { display: none; }
+.evidence-summary:hover { color: #0F172A; }
+.evidence-details .diff-code {
+  font-family: 'JetBrains Mono', monospace;
+  font-size:   12px;
+  background:  #0F172A;
+  color:       #E2E8F0;
+  padding:     12px;
+  border-radius: 4px;
+  overflow-x:  auto;
+  margin-top:  8px;
+  white-space: pre;
+}
+.no-evidence { font-size: 12px; color: #94A3B8; font-style: italic; }
