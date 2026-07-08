@@ -53,41 +53,54 @@ templ CategoryBadge(cat contracts.CapCategory) {
 	<span class={ "cap-badge " + categoryBadgeClass(cat) }>{ categoryLabel(cat) }</span>
 }
 
-// evidenceLines returns at most the first 2 lines of raw evidence.
-func evidenceLines(raw string) string {
+// cleanEvidence strips ALL CAPS label lines and "TASS Agent:" prefixes,
+// then returns at most the first 2 meaningful lines of evidence.
+func cleanEvidence(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
-	lines := strings.SplitN(trimmed, "\n", 3)
-	if len(lines) > 2 {
-		lines = lines[:2]
+	var out []string
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimPrefix(line, "TASS Agent: ")
+		line = strings.TrimPrefix(line, "TASS Agent:")
+		s := strings.TrimSpace(line)
+		if s == strings.ToUpper(s) && strings.HasSuffix(s, ":") {
+			continue
+		}
+		out = append(out, line)
+		if len(out) == 2 {
+			break
+		}
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(out, "\n")
 }
 
 // VerifyPageData bundles everything needed to render the verify page.
 type VerifyPageData struct {
-	Scan         *storage.ScanResult
-	Decisions    map[string]storage.VerificationDecision // capID → decision
-	Login        string
-	Avatar       string
-	BaseURL      string
-	RepoFullName string // e.g. "owner/repo" for the "View PR" link
+	Scan            *storage.ScanResult
+	Decisions       map[string]storage.VerificationDecision // capID → decision
+	Login           string
+	Avatar          string
+	BaseURL         string
+	RepoFullName    string // e.g. "owner/repo" for the "View PR" link
+	ReadOnly        bool   // true when user has < Approver role (no buttons rendered)
+	CapabilityCount int    // number of novel capabilities to review
+	PRGitHubURL     string // full GitHub PR URL
+	RepoName        string // "owner/repo" display label
 }
 
 // Verify renders the main verification page for a single scan.
 templ Verify(d VerifyPageData) {
 	@Page(fmt.Sprintf("PR #%d — Verify", d.Scan.PRNumber), d.Login, d.Avatar) {
-		<div class="page-header">
-			<h2>PR #{ fmt.Sprintf("%d", d.Scan.PRNumber) } — { d.Scan.HeadBranch }</h2>
-			<p>
-				{ fmt.Sprintf("%d", d.Scan.NovelCount) } new { plural(d.Scan.NovelCount, "capability", "capabilities") } detected
-				if d.RepoFullName != "" {
-					· { d.RepoFullName } ·
-					<a href={ templ.SafeURL(fmt.Sprintf("https://github.com/%s/pull/%d", d.RepoFullName, d.Scan.PRNumber)) } target="_blank">View PR on GitHub ↗</a>
-				}
-			</p>
+		<div class="verify-header">
+			<div class="verify-header-left">
+				<div class="verify-breadcrumb">{ d.RepoName } / PR #{ fmt.Sprintf("%d", d.Scan.PRNumber) } / Pending Review</div>
+				<h2 class="verify-title">{ fmt.Sprintf("%d", d.CapabilityCount) } Capabilities Require Your Review</h2>
+			</div>
+			if d.PRGitHubURL != "" {
+				<a href={ templ.SafeURL(d.PRGitHubURL) } target="_blank" class="pr-link">PR #{ fmt.Sprintf("%d", d.Scan.PRNumber) } open — GitHub ↗</a>
+			}
 		</div>
 
 		<div id="progress-section">
@@ -100,9 +113,13 @@ templ Verify(d VerifyPageData) {
 			}
 		</div>
 
+		if d.ReadOnly {
+			<div class="readonly-banner">You have read-only access to this repository. Confirming or reverting capabilities requires write access.</div>
+		}
+
 		<div id="capability-list">
 			for _, cap := range d.Scan.Capabilities {
-				@CapabilityCard(cap, d.Decisions[cap.ID], d.Scan.ID, d.BaseURL)
+				@CapabilityCard(cap, d.Decisions[cap.ID], d.Scan.ID, d.BaseURL, d.ReadOnly)
 			}
 		</div>
 	}
@@ -117,7 +134,7 @@ templ ProgressBar(decided, total int) {
 	</div>
 }
 
-templ CapabilityCard(cap contracts.Capability, dec storage.VerificationDecision, scanID, baseURL string) {
+templ CapabilityCard(cap contracts.Capability, dec storage.VerificationDecision, scanID, baseURL string, readOnly bool) {
 	<div
 		id={ "cap-" + safeID(cap.ID) }
 		class={ cardClass(dec) }
@@ -135,36 +152,41 @@ templ CapabilityCard(cap contracts.Capability, dec storage.VerificationDecision,
 						· { string(cap.Source) }
 					</div>
 				}
-				if evidenceLines(cap.RawEvidence) != "" {
-					<div class="cap-evidence">{ evidenceLines(cap.RawEvidence) }</div>
+				if cleanEvidence(cap.RawEvidence) != "" {
+					<div class="cap-evidence-block">{ cleanEvidence(cap.RawEvidence) }</div>
 				}
 			</div>
 			if dec.ID == "" {
-				<div class="cap-actions">
-					<input
-						type="text"
-						id={ "note-" + safeID(cap.ID) }
-						name="justification"
-						placeholder="Optional note…"
-						style="font-size:12px;padding:4px 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);color:var(--fg);width:180px"
-					/>
-					<button
-						hx-post="/ui/verify"
-						hx-include={ "#note-" + safeID(cap.ID) }
-						hx-vals={ fmt.Sprintf(`{"scan_id":%q,"capability_id":%q,"decision":"confirm"}`, scanID, cap.ID) }
-						hx-target={ "#cap-" + safeID(cap.ID) }
-						hx-swap="outerHTML"
-						class="btn btn-confirm"
-					>Confirm</button>
-					<button
-						hx-post="/ui/verify"
-						hx-include={ "#note-" + safeID(cap.ID) }
-						hx-vals={ fmt.Sprintf(`{"scan_id":%q,"capability_id":%q,"decision":"revert"}`, scanID, cap.ID) }
-						hx-target={ "#cap-" + safeID(cap.ID) }
-						hx-swap="outerHTML"
-						class="btn btn-revert"
-					>Revert</button>
-				</div>
+				if !readOnly {
+					<div class="cap-actions">
+						<input
+							type="text"
+							id={ "note-" + safeID(cap.ID) }
+							name="justification"
+							placeholder="Optional note…"
+							style="font-size:12px;padding:4px 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);color:var(--fg);width:180px"
+						/>
+						<div class="cap-buttons">
+							<button
+								hx-post="/ui/verify"
+								hx-include={ "#note-" + safeID(cap.ID) }
+								hx-vals={ fmt.Sprintf(`{"scan_id":%q,"capability_id":%q,"decision":"revert"}`, scanID, cap.ID) }
+								hx-target={ "#cap-" + safeID(cap.ID) }
+								hx-swap="outerHTML"
+								class="btn btn-revert-outline"
+							>Revert</button>
+							<button
+								hx-post="/ui/verify"
+								hx-include={ "#note-" + safeID(cap.ID) }
+								hx-vals={ fmt.Sprintf(`{"scan_id":%q,"capability_id":%q,"decision":"confirm"}`, scanID, cap.ID) }
+								hx-target={ "#cap-" + safeID(cap.ID) }
+								hx-swap="outerHTML"
+								class="btn btn-confirm-dark"
+							>Confirm</button>
+						</div>
+						<div class="ledger-note">Decisions are logged and cannot be undone without an audit trail.</div>
+					</div>
+				}
 			} else {
 				if string(dec.Decision) == "confirm" {
 					<div class="decided-label">
@@ -193,8 +215,8 @@ templ SuccessBanner(scan *storage.ScanResult) {
 }
 
 // CapabilityCardFragment is the HTMX partial returned after a decision.
-templ CapabilityCardFragment(cap contracts.Capability, dec storage.VerificationDecision, scanID, baseURL string, allDone bool, scan *storage.ScanResult) {
-	@CapabilityCard(cap, dec, scanID, baseURL)
+templ CapabilityCardFragment(cap contracts.Capability, dec storage.VerificationDecision, scanID, baseURL string, allDone bool, scan *storage.ScanResult, readOnly bool) {
+	@CapabilityCard(cap, dec, scanID, baseURL, readOnly)
 	if allDone {
 		<div id="all-done-banner" hx-swap-oob="true">
 			@SuccessBanner(scan)

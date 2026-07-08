@@ -136,18 +136,21 @@ func (h *VerifyPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// RBAC: Approver (GitHub write+) may open the verify UI.
+	// RBAC: Viewer+ may view (read-only); Approver+ may act on capabilities.
+	// Fail closed for users with no access or on API error.
+	var readOnly bool
 	if h.rbacCache != nil && h.fetchPerm != nil && scan.FullName != "" {
 		parts := strings.SplitN(scan.FullName, "/", 2)
 		if len(parts) == 2 {
-			if _, err := h.rbacCache.Enforce(r.Context(), sess.GitHubLogin, sess.AccessToken,
-				parts[0], parts[1], auth.RoleApprover, h.fetchPerm); err != nil {
+			role, err := h.rbacCache.Resolve(ctx, sess.GitHubLogin, sess.AccessToken, parts[0], parts[1], h.fetchPerm)
+			if err != nil || role == auth.RoleNone {
 				slog.Warn("verify page: rbac denied", "login", sess.GitHubLogin, "repo", scan.FullName, "error", err)
 				render(w, r, http.StatusForbidden,
 					templates.ErrorPage(sess.GitHubLogin, sess.AvatarURL,
-						"You need write access or higher on "+scan.FullName+" to review capabilities for this pull request."))
+						"You need at least read access on "+scan.FullName+" to view this page."))
 				return
 			}
+			readOnly = role < auth.RoleApprover
 		}
 	}
 
@@ -156,13 +159,22 @@ func (h *VerifyPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		decMap[d.CapabilityID] = d
 	}
 
+	prURL := ""
+	if scan.FullName != "" {
+		prURL = fmt.Sprintf("https://github.com/%s/pull/%d", scan.FullName, scan.PRNumber)
+	}
+
 	data := templates.VerifyPageData{
-		Scan:         scan,
-		Decisions:    decMap,
-		Login:        sess.GitHubLogin,
-		Avatar:       sess.AvatarURL,
-		BaseURL:      h.baseURL,
-		RepoFullName: scan.FullName,
+		Scan:            scan,
+		Decisions:       decMap,
+		Login:           sess.GitHubLogin,
+		Avatar:          sess.AvatarURL,
+		BaseURL:         h.baseURL,
+		RepoFullName:    scan.FullName,
+		ReadOnly:        readOnly,
+		CapabilityCount: scan.NovelCount,
+		PRGitHubURL:     prURL,
+		RepoName:        scan.FullName,
 	}
 	render(w, r, http.StatusOK, templates.Verify(data))
 }
@@ -494,7 +506,7 @@ func (h *UIVerifyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	render(w, r, http.StatusOK, templates.CapabilityCardFragment(cap, dec, scanID, h.baseURL, result.AllDecided, scan))
+	render(w, r, http.StatusOK, templates.CapabilityCardFragment(cap, dec, scanID, h.baseURL, result.AllDecided, scan, false))
 }
 
 // AuditPageHandler serves GET /audit/{repo_id}[?from=...&to=...].
