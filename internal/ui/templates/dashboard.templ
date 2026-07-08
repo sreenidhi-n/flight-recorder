@@ -15,6 +15,7 @@ type DashboardData struct {
 	RepoStatsList  []RepoStatRow
 	RecentScans    []storage.RecentScan
 	AppInstallURL  string // https://github.com/apps/{slug}/installations/new — empty if slug unset
+	SoloMode       bool   // true when the installation has exactly one collaborator
 }
 
 type RepoStatRow struct {

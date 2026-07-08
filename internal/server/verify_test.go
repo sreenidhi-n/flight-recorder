@@ -124,6 +124,12 @@ func (m *serverMemStore) GetConfirmedCapabilities(_ context.Context, _ int64, _ 
 func (m *serverMemStore) ListRepoNamesForInstallation(_ context.Context, _ int64) ([]string, error) {
 	return nil, nil
 }
+func (m *serverMemStore) SetInstallationMeta(_ context.Context, _ int64, _ bool, _ time.Time) error {
+	return nil
+}
+func (m *serverMemStore) GetInstallationSoloMode(_ context.Context, _ int64) (bool, error) {
+	return false, nil
+}
 func (m *serverMemStore) Close() error { return nil }
 
 // --- helpers ---

@@ -40,13 +40,14 @@ func StaticHandler() http.Handler {
 
 // --- Handler structs ---
 
-// IndexHandler serves GET / — landing page or redirect.
+// IndexHandler serves GET / — landing page or smart redirect for logged-in users.
 type IndexHandler struct {
 	sessions *auth.SessionStore
+	store    storage.Store
 }
 
-func NewIndexHandler(sessions *auth.SessionStore) *IndexHandler {
-	return &IndexHandler{sessions: sessions}
+func NewIndexHandler(sessions *auth.SessionStore, store storage.Store) *IndexHandler {
+	return &IndexHandler{sessions: sessions, store: store}
 }
 
 func (h *IndexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -55,11 +56,22 @@ func (h *IndexHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := auth.SessionFromStore(h.sessions, r)
-	if sess != nil {
-		http.Redirect(w, r, "/dashboard", http.StatusFound)
+	if sess == nil {
+		render(w, r, http.StatusOK, templates.Index())
 		return
 	}
-	render(w, r, http.StatusOK, templates.Index())
+
+	// Authenticated: route to the most useful landing page for this developer.
+	ctx := r.Context()
+	inst, _ := h.store.GetInstallationByLogin(ctx, sess.GitHubLogin)
+	if inst != nil {
+		solo, _ := h.store.GetInstallationSoloMode(ctx, inst.ID)
+		if solo {
+			http.Redirect(w, r, "/pending", http.StatusFound)
+			return
+		}
+	}
+	http.Redirect(w, r, "/dashboard", http.StatusFound)
 }
 
 // DocsHandler serves GET /docs — public onboarding 1-pager.
@@ -221,11 +233,17 @@ func (h *DashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		installURL = "https://github.com/apps/" + h.app.AppSlug + "/installations/new"
 	}
 
+	soloMode := false
+	if instID > 0 {
+		soloMode, _ = h.store.GetInstallationSoloMode(ctx, instID)
+	}
+
 	data := templates.DashboardData{
 		Login:         sess.GitHubLogin,
 		Avatar:        sess.AvatarURL,
 		OrgName:       sess.GitHubLogin,
 		AppInstallURL: installURL,
+		SoloMode:      soloMode,
 	}
 
 	if instID > 0 {
@@ -869,22 +887,29 @@ func (h *ApiGraphHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// RBAC: Admin required (same as UI)
-	if h.rbacCache != nil && h.fetchPerm != nil && instID > 0 {
-		repos, err := h.store.ListRepositoriesByInstallation(ctx, instID)
-		if err != nil || len(repos) == 0 {
-			http.Error(w, `{"error":"no repositories found"}`, http.StatusForbidden)
-			return
-		}
-		names := make([]string, len(repos))
-		for i := range repos {
-			names[i] = repos[i].FullName
-		}
-		ok, _ := auth.HasMinRoleOnAnyRepo(ctx, sess.GitHubLogin, sess.AccessToken, names, auth.RoleAdmin, h.rbacCache, h.fetchPerm)
-		if !ok {
-			http.Error(w, `{"error":"admin role required"}`, http.StatusForbidden)
-			return
-		}
+	// RBAC: strict Admin gate — fail closed on any missing precondition.
+	// v0.2.1: the gate is unconditional; passing nil rbacCache or a missing
+	// installation is now a hard 403, not a bypass (BP cross-repo RBAC fix).
+	if h.rbacCache == nil || h.fetchPerm == nil {
+		http.Error(w, `{"error":"rbac not configured","required_role":"admin"}`, http.StatusForbidden)
+		return
+	}
+	if instID == 0 {
+		http.Error(w, `{"error":"installation not found","required_role":"admin"}`, http.StatusForbidden)
+		return
+	}
+	repos, err := h.store.ListRepositoriesByInstallation(ctx, instID)
+	if err != nil || len(repos) == 0 {
+		http.Error(w, `{"error":"no repositories found","required_role":"admin"}`, http.StatusForbidden)
+		return
+	}
+	names := make([]string, len(repos))
+	for i := range repos {
+		names[i] = repos[i].FullName
+	}
+	if ok, _ := auth.HasMinRoleOnAnyRepo(ctx, sess.GitHubLogin, sess.AccessToken, names, auth.RoleAdmin, h.rbacCache, h.fetchPerm); !ok {
+		http.Error(w, `{"error":"forbidden","required_role":"admin","actual_role":"below_admin"}`, http.StatusForbidden)
+		return
 	}
 
 	q := r.URL.Query()

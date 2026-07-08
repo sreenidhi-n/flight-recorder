@@ -133,7 +133,7 @@ func runServe(args []string) error {
 	complianceHandler := server.NewComplianceHandler(store, version, auditEmitter, rbacCache, fetchPerm, sessions)
 
 	// --- UI handlers ---
-	indexHandler := ui.NewIndexHandler(sessions)
+	indexHandler := ui.NewIndexHandler(sessions, store)
 	verifyPageHandler := ui.NewVerifyPageHandler(store, sessions, baseURL, rbacCache, fetchPerm)
 	uiVerifyHandler := ui.NewUIVerifyHandler(verifier, store, sessions, baseURL, rbacCache, fetchPerm)
 	dashboardHandler := ui.NewDashboardHandler(store, sessions, app, rbacCache, fetchPerm)

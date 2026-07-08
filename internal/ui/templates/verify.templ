@@ -47,6 +47,12 @@ func categoryLabel(cat contracts.CapCategory) string {
 	}
 }
 
+// CategoryBadge renders a colored capability category pill.
+// Used by verify, mitigation, and simulation templates.
+templ CategoryBadge(cat contracts.CapCategory) {
+	<span class={ "cap-badge " + categoryBadgeClass(cat) }>{ categoryLabel(cat) }</span>
+}
+
 // evidenceLines returns at most the first 2 lines of raw evidence.
 func evidenceLines(raw string) string {
 	trimmed := strings.TrimSpace(raw)

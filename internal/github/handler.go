@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/tass-security/tass/internal/storage"
 )
@@ -98,6 +100,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleInstallation(ctx, body, deliveryID)
 		case "issue_comment":
 			h.handleIssueComment(ctx, body, deliveryID)
+		case "check_run":
+			h.handleCheckRun(ctx, body, deliveryID)
+		case "check_suite":
+			h.handleCheckSuite(ctx, body, deliveryID)
 		default:
 			slog.Debug("webhook: ignoring unhandled event type", "event", eventType)
 		}
@@ -177,6 +183,10 @@ func (h *Handler) handleInstallation(ctx context.Context, body []byte, deliveryI
 			slog.Error("webhook: store installation", "error", err,
 				"installation_id", event.Installation.ID)
 		}
+
+		// Detect solo installation (fail open — never block the install event).
+		h.detectAndStoreSoloMode(ctx, event.Installation.ID, event.Repositories)
+
 		if h.firstRun != nil && len(event.Repositories) > 0 {
 			h.firstRun.Run(ctx, event.Installation.ID, event.Repositories)
 		}
@@ -204,6 +214,146 @@ func (h *Handler) handleIssueComment(ctx context.Context, body []byte, deliveryI
 		return
 	}
 	h.slashHandler.Handle(ctx, event)
+}
+
+// handleCheckRun responds to check_run.rerequested events by re-triggering the
+// full scan pipeline for the associated pull request. This lets developers
+// manually re-run TASS checks from the GitHub UI without pushing a new commit.
+func (h *Handler) handleCheckRun(ctx context.Context, body []byte, deliveryID string) {
+	var event CheckRunEvent
+	if err := json.Unmarshal(body, &event); err != nil {
+		slog.Error("webhook: parse check_run event", "error", err, "delivery", deliveryID)
+		return
+	}
+
+	if event.Action != "rerequested" {
+		slog.Debug("webhook: ignoring check_run action", "action", event.Action)
+		return
+	}
+	if len(event.CheckRun.PullRequests) == 0 {
+		slog.Warn("webhook: check_run rerequested but no PR associated", "delivery", deliveryID)
+		return
+	}
+
+	installationID := int64(0)
+	if event.Installation != nil {
+		installationID = event.Installation.ID
+	}
+
+	pr := event.CheckRun.PullRequests[0]
+	slog.Info("webhook: check_run rerequested — re-triggering scan",
+		"repo", event.Repository.FullName,
+		"pr", pr.Number,
+		"head_sha", event.CheckRun.HeadSHA,
+	)
+
+	if h.onScan == nil {
+		return
+	}
+	req := ScanRequest{
+		InstallationID: installationID,
+		RepoID:         event.Repository.ID,
+		RepoFullName:   event.Repository.FullName,
+		PRNumber:       pr.Number,
+		HeadSHA:        event.CheckRun.HeadSHA,
+		BaseSHA:        pr.Base.SHA,
+		HeadBranch:     pr.Head.Ref,
+		BaseBranch:     pr.Base.Ref,
+	}
+	h.onScan(ctx, req)
+}
+
+// handleCheckSuite responds to check_suite.requested events (e.g., when a new
+// push triggers a suite) by re-running the scan for the associated PR.
+func (h *Handler) handleCheckSuite(ctx context.Context, body []byte, deliveryID string) {
+	var event CheckSuiteEvent
+	if err := json.Unmarshal(body, &event); err != nil {
+		slog.Error("webhook: parse check_suite event", "error", err, "delivery", deliveryID)
+		return
+	}
+
+	if event.Action != "requested" && event.Action != "rerequested" {
+		slog.Debug("webhook: ignoring check_suite action", "action", event.Action)
+		return
+	}
+	if len(event.CheckSuite.PullRequests) == 0 {
+		slog.Debug("webhook: check_suite has no associated PRs, skipping", "delivery", deliveryID)
+		return
+	}
+
+	installationID := int64(0)
+	if event.Installation != nil {
+		installationID = event.Installation.ID
+	}
+
+	pr := event.CheckSuite.PullRequests[0]
+	slog.Info("webhook: check_suite requested — re-triggering scan",
+		"repo", event.Repository.FullName,
+		"pr", pr.Number,
+		"head_sha", event.CheckSuite.HeadSHA,
+	)
+
+	if h.onScan == nil {
+		return
+	}
+	req := ScanRequest{
+		InstallationID: installationID,
+		RepoID:         event.Repository.ID,
+		RepoFullName:   event.Repository.FullName,
+		PRNumber:       pr.Number,
+		HeadSHA:        event.CheckSuite.HeadSHA,
+		BaseSHA:        pr.Base.SHA,
+		HeadBranch:     pr.Head.Ref,
+		BaseBranch:     pr.Base.Ref,
+	}
+	h.onScan(ctx, req)
+}
+
+// detectAndStoreSoloMode checks whether the installation is a solo developer
+// and persists the result. Errors are logged and never propagate.
+func (h *Handler) detectAndStoreSoloMode(ctx context.Context, installationID int64, repos []InstallationRepo) {
+	if len(repos) == 0 {
+		return
+	}
+	token, err := h.app.GetInstallationToken(ctx, installationID)
+	if err != nil {
+		slog.Warn("webhook: could not get installation token for solo detection",
+			"installation_id", installationID, "error", err)
+		return
+	}
+
+	client := &http.Client{}
+	client.Transport = &bearerTransport{token: token, base: http.DefaultTransport}
+
+	// Use the first repo to assess collaborator count.
+	parts := strings.SplitN(repos[0].FullName, "/", 2)
+	if len(parts) != 2 {
+		return
+	}
+	solo, err := detectSoloInstallation(ctx, client, h.app.base(), parts[0], parts[1])
+	if err != nil {
+		slog.Warn("webhook: solo detection failed (treating as team)",
+			"installation_id", installationID, "repo", repos[0].FullName, "error", err)
+		return
+	}
+
+	if err := h.store.SetInstallationMeta(ctx, installationID, solo, time.Now()); err != nil {
+		slog.Error("webhook: persist solo mode", "installation_id", installationID, "error", err)
+	}
+	slog.Info("webhook: solo mode detection complete",
+		"installation_id", installationID, "solo", solo)
+}
+
+// bearerTransport injects an Authorization header on every request.
+type bearerTransport struct {
+	token string
+	base  http.RoundTripper
+}
+
+func (t *bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r2 := r.Clone(r.Context())
+	r2.Header.Set("Authorization", "Bearer "+t.token)
+	return t.base.RoundTrip(r2)
 }
 
 // WebhookURL returns a formatted string describing where to point GitHub.

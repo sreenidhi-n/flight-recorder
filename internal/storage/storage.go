@@ -33,6 +33,8 @@ type Store interface {
 	UpsertInstallation(ctx context.Context, inst Installation) error
 	GetInstallation(ctx context.Context, id int64) (*Installation, error)
 	GetInstallationByLogin(ctx context.Context, accountLogin string) (*Installation, error)
+	SetInstallationMeta(ctx context.Context, installationID int64, soloMode bool, installedAt time.Time) error
+	GetInstallationSoloMode(ctx context.Context, installationID int64) (bool, error)
 
 	// Repository management
 	UpsertRepository(ctx context.Context, repo Repository) error
@@ -433,6 +435,37 @@ func (s *SQLiteStore) GetInstallationByLogin(ctx context.Context, accountLogin s
 	inst.InstalledAt, _ = time.Parse(time.RFC3339, installedAt)
 	inst.TokenExpiresAt, _ = time.Parse(time.RFC3339, tokenExp)
 	return &inst, nil
+}
+
+// SetInstallationMeta persists solo_mode and (if not already set) installed_at.
+// Called after installation.created to record the collaborator count result.
+func (s *SQLiteStore) SetInstallationMeta(ctx context.Context, installationID int64, soloMode bool, installedAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE installations
+		SET solo_mode   = ?,
+		    installed_at = COALESCE(NULLIF(installed_at, ''), ?)
+		WHERE id = ?
+	`, soloMode, installedAt.UTC().Format(time.RFC3339), installationID)
+	if err != nil {
+		return fmt.Errorf("storage: set installation meta %d: %w", installationID, err)
+	}
+	return nil
+}
+
+// GetInstallationSoloMode returns the solo_mode flag for an installation.
+// Returns false (not an error) when the row does not exist.
+func (s *SQLiteStore) GetInstallationSoloMode(ctx context.Context, installationID int64) (bool, error) {
+	var solo bool
+	err := s.db.QueryRowContext(ctx,
+		`SELECT solo_mode FROM installations WHERE id = ?`, installationID,
+	).Scan(&solo)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("storage: get installation solo mode %d: %w", installationID, err)
+	}
+	return solo, nil
 }
 
 // --- Repository ---

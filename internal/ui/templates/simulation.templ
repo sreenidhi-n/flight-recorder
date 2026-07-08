@@ -1,0 +1,114 @@
+package templates
+
+import (
+	"fmt"
+	"github.com/tass-security/tass/pkg/contracts"
+)
+
+// SimulationPageData is the data model for the /simulation/:scan_id page.
+type SimulationPageData struct {
+	ScanID     string
+	Capability contracts.Capability
+	FuzzStub   string
+	Login      string
+	Avatar     string
+}
+
+// SimulationPage renders the "Honey-Pot" demo: shows a fuzz stub and streams
+// simulated CI output via HTMX polling to demonstrate the fuzzer breaking the build.
+templ SimulationPage(d SimulationPageData) {
+	@Page("Simulation — "+d.ScanID, d.Login, d.Avatar) {
+		<div style="margin-bottom: 24px;">
+			<h1 style="font-size: 20px; font-weight: 600;">Fuzz Simulation</h1>
+			<p style="color: var(--fg2); margin-top: 4px; font-size: 14px;">
+				Simulating fuzzer execution for
+				<strong>{ d.Capability.Name }</strong>
+				— watch it break the build.
+			</p>
+		</div>
+		<!-- Capability info -->
+		<div class="card" style="padding: 16px 20px; margin-bottom: 20px; display: flex; gap: 16px; align-items: flex-start;">
+			@CategoryBadge(d.Capability.Category)
+			<div>
+				<div style="font-weight: 500;">{ d.Capability.Name }</div>
+				<div class="mono" style="font-size: 12px; color: var(--fg2);">{ d.Capability.ID }</div>
+				if d.Capability.Location.File != "" {
+					<div class="mono" style="font-size: 12px; color: var(--fg3); margin-top: 2px;">
+						{ d.Capability.Location.File }
+						if d.Capability.Location.Line > 0 {
+							:{ fmt.Sprintf("%d", d.Capability.Location.Line) }
+						}
+					</div>
+				}
+			</div>
+		</div>
+		<!-- Generated fuzz stub -->
+		if d.FuzzStub != "" {
+			<div style="margin-bottom: 20px;">
+				<div style="font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--fg2); margin-bottom: 8px;">
+					Generated Fuzz Harness
+				</div>
+				<pre class="evidence-block" style="overflow-x: auto; max-height: 320px;">{ d.FuzzStub }</pre>
+			</div>
+		}
+		<!-- CI output stream -->
+		<div>
+			<div style="display: flex; align-items: center; gap: 12px; margin-bottom: 8px;">
+				<div style="font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--fg2);">
+					Simulated CI Output
+				</div>
+				<button
+					id="start-sim-btn"
+					class="btn-primary"
+					style="font-size: 12px; padding: 4px 12px;"
+					hx-get={ "/api/simulation/" + d.ScanID + "/stream" }
+					hx-target="#ci-output"
+					hx-swap="beforeend"
+					hx-trigger="click"
+					hx-indicator="#sim-spinner"
+					onclick="document.getElementById('start-sim-btn').disabled=true; startSimPolling();">
+					▶ Run Simulation
+				</button>
+				<span id="sim-spinner" class="htmx-indicator" style="font-size: 12px; color: var(--fg2);">Running&hellip;</span>
+			</div>
+			<pre id="ci-output"
+				class="evidence-block"
+				style="min-height: 200px; max-height: 500px; overflow-y: auto; font-size: 12px; line-height: 1.5; background: #0d1117; color: #e6edf3; padding: 16px; border-radius: var(--radius);">
+				<span style="color: #8b949e;"># Waiting for simulation start&hellip;</span>
+			</pre>
+		</div>
+		<script>
+			function startSimPolling() {
+				let tick = 0;
+				const maxTicks = 12;
+				const interval = setInterval(function() {
+					tick++;
+					htmx.ajax('GET', '/api/simulation/' + encodeURIComponent('{ d.ScanID }') + '/stream?tick=' + tick, {
+						target: '#ci-output',
+						swap: 'beforeend'
+					});
+					if (tick >= maxTicks) {
+						clearInterval(interval);
+						document.getElementById('sim-spinner').style.display = 'none';
+					}
+				}, 800);
+			}
+		</script>
+	}
+}
+
+// SimulationStreamPartial is the HTMX partial for one tick of simulated CI output.
+// Returned by GET /api/simulation/:scan_id/stream?tick=N
+templ SimulationStreamPartial(lines []string, done bool) {
+	for _, line := range lines {
+		<span style="display:block;">{ line }</span>
+	}
+	if done {
+		<span style="display:block; color: #f85149; font-weight: bold; margin-top: 8px;">
+			FAIL — fuzzer found a panic! go test -fuzz exited with status 2.
+		</span>
+		<span style="display:block; color: #8b949e; margin-top: 4px;">
+			✓ TASS correctly predicted this capability needed hardening.
+		</span>
+	}
+}

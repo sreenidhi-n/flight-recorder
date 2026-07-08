@@ -158,6 +158,16 @@ func (m *memStore) GetConfirmedCapabilities(_ context.Context, _ int64, _ storag
 func (m *memStore) ListRepoNamesForInstallation(_ context.Context, _ int64) ([]string, error) {
 	return nil, nil
 }
+func (m *memStore) SetInstallationMeta(_ context.Context, id int64, soloMode bool, installedAt time.Time) error {
+	if i, ok := m.installations[id]; ok {
+		i.InstalledAt = installedAt
+		m.installations[id] = i
+	}
+	return nil
+}
+func (m *memStore) GetInstallationSoloMode(_ context.Context, id int64) (bool, error) {
+	return false, nil
+}
 func (m *memStore) Close() error { return nil }
 
 // --- helpers ---
@@ -386,5 +396,164 @@ func TestHandler_UnknownEvent_Accepted(t *testing.T) {
 	rr := postWebhook(t, h, "ping", payload)
 	if rr.Code != http.StatusAccepted {
 		t.Errorf("expected 202 for unknown event, got %d", rr.Code)
+	}
+}
+
+// TestHandler_CheckRunRerequested verifies that a check_run.rerequested event
+// re-triggers the scan pipeline without crashing (Phase 3 mock webhook verification).
+func TestHandler_CheckRunRerequested(t *testing.T) {
+	h, _, received := newHandlerWithCapture(t)
+
+	payload := map[string]any{
+		"action": "rerequested",
+		"check_run": map[string]any{
+			"id":       int64(789),
+			"name":     "TASS: Capability Scanner",
+			"head_sha": "feedcafe",
+			"pull_requests": []map[string]any{
+				{
+					"number": 55,
+					"head": map[string]any{
+						"sha": "feedcafe",
+						"ref": "feat/payments",
+						"repo": map[string]any{
+							"id":        111,
+							"full_name": "acme/payments",
+						},
+					},
+					"base": map[string]any{
+						"sha": "aabbccdd",
+						"ref": "main",
+						"repo": map[string]any{
+							"id":        111,
+							"full_name": "acme/payments",
+						},
+					},
+				},
+			},
+		},
+		"repository": map[string]any{
+			"id":             111,
+			"full_name":      "acme/payments",
+			"private":        false,
+			"default_branch": "main",
+		},
+		"installation": map[string]any{"id": 42},
+	}
+
+	rr := postWebhook(t, h, "check_run", payload)
+	if rr.Code != http.StatusAccepted {
+		t.Errorf("expected 202, got %d", rr.Code)
+	}
+
+	// Pipeline must re-trigger for the associated PR.
+	select {
+	case req := <-received:
+		if req.PRNumber != 55 {
+			t.Errorf("PRNumber: got %d, want 55", req.PRNumber)
+		}
+		if req.HeadSHA != "feedcafe" {
+			t.Errorf("HeadSHA: got %q, want feedcafe", req.HeadSHA)
+		}
+		if req.BaseSHA != "aabbccdd" {
+			t.Errorf("BaseSHA: got %q, want aabbccdd", req.BaseSHA)
+		}
+		if req.RepoFullName != "acme/payments" {
+			t.Errorf("RepoFullName: got %q, want acme/payments", req.RepoFullName)
+		}
+		if req.InstallationID != 42 {
+			t.Errorf("InstallationID: got %d, want 42", req.InstallationID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for scan request from check_run.rerequested")
+	}
+}
+
+// TestHandler_CheckRunCreated_Ignored verifies that non-rerequested check_run
+// actions do not trigger a scan.
+func TestHandler_CheckRunCreated_Ignored(t *testing.T) {
+	h, _, received := newHandlerWithCapture(t)
+
+	payload := map[string]any{
+		"action": "created",
+		"check_run": map[string]any{
+			"id":           int64(100),
+			"head_sha":     "abc123",
+			"pull_requests": []map[string]any{},
+		},
+		"repository": map[string]any{
+			"id":        1,
+			"full_name": "org/repo",
+		},
+	}
+
+	rr := postWebhook(t, h, "check_run", payload)
+	if rr.Code != http.StatusAccepted {
+		t.Errorf("expected 202, got %d", rr.Code)
+	}
+
+	select {
+	case req := <-received:
+		t.Errorf("unexpected scan triggered for check_run.created: %+v", req)
+	case <-time.After(200 * time.Millisecond):
+		// good — nothing fired
+	}
+}
+
+// TestHandler_CheckSuiteRequested verifies that a check_suite.requested event
+// re-triggers the scan pipeline for the associated PR.
+func TestHandler_CheckSuiteRequested(t *testing.T) {
+	h, _, received := newHandlerWithCapture(t)
+
+	payload := map[string]any{
+		"action": "requested",
+		"check_suite": map[string]any{
+			"id":          int64(500),
+			"head_branch": "feat/auth",
+			"head_sha":    "1234abcd",
+			"pull_requests": []map[string]any{
+				{
+					"number": 99,
+					"head": map[string]any{
+						"sha": "1234abcd",
+						"ref": "feat/auth",
+						"repo": map[string]any{
+							"id":        222,
+							"full_name": "corp/api",
+						},
+					},
+					"base": map[string]any{
+						"sha": "99998888",
+						"ref": "main",
+						"repo": map[string]any{
+							"id":        222,
+							"full_name": "corp/api",
+						},
+					},
+				},
+			},
+		},
+		"repository": map[string]any{
+			"id":        222,
+			"full_name": "corp/api",
+		},
+		"installation": map[string]any{"id": 77},
+	}
+
+	rr := postWebhook(t, h, "check_suite", payload)
+	if rr.Code != http.StatusAccepted {
+		t.Errorf("expected 202, got %d", rr.Code)
+	}
+
+	select {
+	case req := <-received:
+		if req.PRNumber != 99 {
+			t.Errorf("PRNumber: got %d, want 99", req.PRNumber)
+		}
+		if req.HeadSHA != "1234abcd" {
+			t.Errorf("HeadSHA: got %q, want 1234abcd", req.HeadSHA)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for scan request from check_suite.requested")
 	}
 }

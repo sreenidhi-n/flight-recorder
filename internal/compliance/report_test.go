@@ -427,4 +427,10 @@ func (s *testStore) GetConfirmedCapabilities(_ context.Context, _ int64, _ stora
 func (s *testStore) ListRepoNamesForInstallation(_ context.Context, _ int64) ([]string, error) {
 	return nil, nil
 }
+func (s *testStore) SetInstallationMeta(_ context.Context, _ int64, _ bool, _ time.Time) error {
+	return nil
+}
+func (s *testStore) GetInstallationSoloMode(_ context.Context, _ int64) (bool, error) {
+	return false, nil
+}
 func (s *testStore) Close() error { return nil }
