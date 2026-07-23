@@ -1,6 +1,6 @@
 # TASS — Architecture Specification
 
-**Version:** 0.2 · **Spec ref:** capability-manifest-spec@0.1 · **Status:** Active
+**Version:** 0.3 · **Spec ref:** capability-manifest-spec@0.1 · **Status:** Active
 
 This document is the absolute boundary definition for all TASS implementation work. Every invariant stated here is enforced. Deviation is a defect.
 
@@ -23,11 +23,11 @@ TASS is a single statically-linked Go binary (`cmd/tass`). It is deployed as pid
 │  │  (CGO)         │  │  (HTTP)        │  │  (Templ + HTMX)        │  │
 │  └──────┬─────────┘  └──────┬─────────┘  └──────────┬─────────────┘  │
 │         │                   │                        │                │
-│  ┌──────┴─────────┐        │                        │                │
-│  │  internal/     │        │                        │                │
-│  │  mitigation/   │        │                        │                │
-│  │  (fuzz + IaC)  │        │                        │                │
-│  └──────┬─────────┘        │                        │                │
+│  ┌──────┴─────────┐  ┌──────┴─────────┐             │                │
+│  │  internal/     │  │  internal/     │             │                │
+│  │  mitigation/   │  │  runtime/      │             │                │
+│  │  (IaC + stubs) │  │  (Layer 2)     │             │                │
+│  └──────┬─────────┘  └──────┬─────────┘             │                │
 │         └──────────────────┴────────────────────────┘                │
 │                             │                                        │
 │                    internal/storage/ (SQLite WAL)                    │
@@ -46,6 +46,8 @@ These constraints are non-negotiable. Any commit that violates one is rejected.
 | I-4 | Zero external assets at runtime | No React, Vue, Angular, Tailwind, Pico CSS, external fonts, CDN links, or JavaScript charting libraries. The UI is Templ + HTMX + hand-written CSS. PDF output uses standard Type1 core fonts. Tree-sitter rules are embedded via `//go:embed`. |
 | I-5 | All secrets via environment variables | Private key is written to disk only by `docker-entrypoint.sh` at container boot, never committed to the image or repository. |
 | I-6 | No `sync.Mutex` parser serialization | Tree-sitter parsers are instantiated per worker goroutine, not shared behind a global lock (see AP-6). |
+| I-7 | No Check Run may conclude `action_required` or `failure` except on a `tass.contract.yaml` violation | Novel-but-permitted capabilities are recorded, not gated. Merge blocking is reserved for policy the customer authored. |
+| I-8 | TASS requires `contents: read` on the GitHub App. It never writes to a customer repository. | The Capability Bill of Materials (CBOM) is a generated export derived from authoritative SQLite state, not a committed artifact. Removes merge-conflict surface and the third-party-write vendor objection. |
 
 ### 1.2 Package Dependency Graph
 
@@ -53,14 +55,15 @@ Allowed import directions. No cycles permitted.
 
 ```
 cmd/tass
-  → internal/{github,server,ui,scanner,auth,audit,compliance,contract,mitigation}
+  → internal/{github,server,ui,scanner,auth,audit,compliance,contract,mitigation,runtime}
   → pkg/{contracts,manifest}
 
 internal/github     → internal/{scanner,storage,audit,contract,mitigation}
                     → pkg/{contracts,manifest}
-internal/server     → internal/{storage,audit,compliance,github,auth}
+internal/server     → internal/{storage,audit,compliance,github,auth,runtime}
 internal/ui         → internal/{storage,mitigation}
 internal/scanner    → pkg/{contracts,manifest}
+internal/runtime    → internal/{storage,contract} → pkg/{contracts,manifest}
 internal/mitigation → internal/contract → pkg/contracts
 internal/audit      → internal/storage  (via adapter: internal/server/audit_adapter.go)
 internal/compliance → internal/{audit,storage}
@@ -84,11 +87,11 @@ Correct build order: `make generate → go build ./cmd/tass → go test ./...`
 
 ---
 
-## 2. The AST Capability Engine (Layers 0, 1, and 2)
+## 2. The Capability Detection Engine (Layers 0, 1, and 2)
 
 ### 2.1 Detection Layers
 
-The engine has two strictly ordered detection layers. Layer 0 always runs first; Layer 1 runs concurrently across files after Layer 0 completes.
+The engine has three strictly ordered detection layers. Layer 0 always runs first; Layer 1 runs concurrently across files after Layer 0 completes; Layer 2 runs asynchronously against ingested runtime telemetry and is not part of the synchronous PR pipeline.
 
 ```
 Layer 0 — Dependency Diffing
@@ -102,6 +105,14 @@ Layer 1 — Tree-sitter AST Queries
   ID:     ast:{lang}:{cap_id}:{symbol_capture_text}
   Note:   Entire file is AST-scanned, not just changed lines.
           manifest.Diff filters by ID.
+
+Layer 2 — Runtime Reconciliation
+  Input:  VPC flow logs, DNS query logs, or structured network telemetry
+          ingested via internal/runtime/
+  Output: []RuntimeObservation{CapabilityID, ObservedAt, DstHost, DstPort}
+  ID:     matches Layer 0/1 IDs — reconciliation uses the same key space
+  Note:   Asynchronous. Does not block the PR pipeline.
+          See §2.7 for the full Layer 2 contract.
 ```
 
 ### 2.2 Tree-sitter Integration
@@ -139,7 +150,7 @@ Categories are assigned at detection time and **never mutated** by downstream sy
 
 ### 2.4 CatLLMExecution — Egress Domain Extraction
 
-`CatLLMExecution` is a Layer 1 category introduced for AI-generated code oversight. Its detection rule (`rules/go/llm_http_client.scm`) uses Tree-sitter S-expression queries with `#match?` predicates to extract **egress domain string literals** from outbound HTTP call sites:
+`CatLLMExecution` is a Layer 1 category for capability governance over AI provider integrations. Its detection rule (`rules/go/llm_http_client.scm`) uses Tree-sitter S-expression queries with `#match?` predicates to extract **egress domain string literals** from outbound HTTP call sites:
 
 ```
 (call_expression
@@ -155,10 +166,7 @@ Categories are assigned at detection time and **never mutated** by downstream sy
 
 The `@url` predicate filters against a hardcoded list of known LLM provider hostnames (OpenAI, Anthropic, Google Gemini, Cohere, Mistral, AWS Bedrock, OpenRouter, Together AI, Replicate, Groq, Perplexity, Hugging Face Inference). Only direct string literals are matched — variables holding URLs are caught by separate SDK-instantiation rules.
 
-`CatLLMExecution` capabilities receive stricter treatment than other categories:
-- They trigger the fuzz-presence check (Section 3).
-- They require the "TASS: Dynamic Red-Team" Check Run to pass before the PR can merge.
-- They are grouped with `CatExternalAPI` for mitigation template selection (AWS IAM Policy).
+`CatLLMExecution` capabilities are grouped with `CatExternalAPI` for mitigation template selection (AWS IAM Policy). They do not trigger any additional blocking mechanism beyond the standard contract check (I-7).
 
 ### 2.5 Manifest Diff Contract
 
@@ -180,17 +188,46 @@ Evaluated on the **novel** slice only, in this exact order:
 
 Rules 1 and 2 are per-capability. Rule 3 is evaluated after all per-capability checks.
 
-CLI exit codes: `0` = clean, `1` = novel capabilities (needs review), `2` = contract violation (hard block).
+CLI exit codes: `0` = clean or novel-but-permitted (I-7; novel capabilities are recorded but are not a failure), `1` = contract violation (hard block). Pass `--strict` to restore exit `1` on any novel capability for teams that want local gating.
 
 `tass.contract.yaml` is fetched from the **base branch** via Contents API, never the PR head. This prevents contract bypass via PR (AP-8).
 
+### 2.7 Layer 2: Runtime Reconciliation
+
+`internal/runtime/` is a first-class detection layer, not an implementation detail. It reconciles the static capability declarations in SQLite against observed runtime behavior from network telemetry. Layer 2 is **asynchronous** and **read-only** with respect to the PR pipeline; it never blocks a merge.
+
+**Input sources:**
+
+| Telemetry type | Ingestion path | Notes |
+|---|---|---|
+| VPC flow logs | `internal/runtime/diff.go` | Parses `src_ip`, `dst_ip`, `dst_port`, `action` from structured log lines. Uses a bounded goroutine pool (errgroup with `SetLimit`); see AP-2. |
+| DNS query logs | `internal/runtime/diff.go` | Extracts queried hostnames; joins against declared `CatNetworkAccess` and `CatLLMExecution` capabilities. |
+| Structured network telemetry | `internal/runtime/diff.go` | Generic `dstHost:dstPort` observations; same reconciliation path. |
+
+**Reconciliation contract** (`internal/runtime/manifest.go`):
+
+`ExtractNetworkEndpoints(manifest *Manifest) []NetworkEndpoint` reads the `endpoints: []string` field on `ManifestEntry`, which is populated at detection time from the `@url` capture in Tree-sitter rules (AP-5, D-12). `ReconcileObservations(declared []NetworkEndpoint, observed []RuntimeObservation) ReconciliationResult` produces:
+
+- `Undeclared` — observed endpoints with no matching declared capability. These surface as a new finding type: a capability that exists at runtime but was never reviewed.
+- `Unobserved` — declared capabilities with no matching runtime observation within the observation window. Informational only; may indicate dead code or infrequently exercised paths.
+- `Confirmed` — declared capabilities for which runtime evidence was observed.
+
+**Storage:** `RuntimeObservation` rows are written to `runtime_observations` (migration 006). `ReconciliationResult` summaries are written to `reconciliation_runs`. Neither table is part of the PR pipeline hot path.
+
+**Surfacing:** The dashboard exposes a "Runtime" tab showing the reconciliation delta. Undeclared observations appear as a distinct finding category in the UI with a "Declare or Dismiss" action — the same Confirm/Revert UX as the PR verify page, but initiated from runtime evidence rather than a code scan.
+
+**Invariants for Layer 2:**
+- Layer 2 never blocks a GitHub Check Run (I-7).
+- Layer 2 ingestion uses a bounded worker pool — no unbounded goroutine fan-out (AP-2).
+- `ExtractNetworkEndpoints` reads `ManifestEntry.endpoints: []string`, not unstructured evidence fields (AP-5, D-12).
+
 ---
 
-## 3. Mitigation & Fuzzing Generator (Phase 3)
+## 3. Mitigation Generation
 
 ### 3.1 Context-Aware Mitigation Templates
 
-`internal/mitigation/generator.go` takes a `contract.Violation` and emits a deterministic, category-specific Infrastructure-as-Code snippet. No network calls, no side effects.
+`internal/mitigation/generator.go` takes a `contract.Violation` or a novel `Capability` and emits a deterministic, category-specific artifact. No network calls, no side effects.
 
 | Capability category | Output type | Template content |
 |---|---|---|
@@ -202,49 +239,21 @@ CLI exit codes: `0` = clean, `1` = novel capabilities (needs review), `2` = cont
 
 Each template receives a `MitigationContext` struct containing: `CapabilityName`, `CapabilityID`, `Category`, `Location` (file:line), `Reason`, `Rule`, and a K8s-name-safe `Slug` (max 50 chars, derived from the capability ID).
 
-Two output modes exist:
+Two output modes:
 - `GenerateMitigation(v) string` — Markdown for GitHub PR comments.
 - `GenerateMitigationData(v) MitigationData` — structured output for the web UI (heading, language tag, raw snippet, context).
 
-### 3.2 The Red-Teaming Loop
+**Fuzz stub generation** (`internal/mitigation/fuzz_stub.go`):
 
-The Red-Teaming Loop is TASS's mechanism for enforcing fuzz test coverage on high-risk capabilities. It operates as a three-stage pipeline within `internal/github/pipeline.go`.
+`GenerateFuzzStub(cap Capability) string` is an **on-demand artifact** — it produces a ready-to-paste `testing.F` fuzz harness tailored to the capability's category. It is invoked from the verify page UI ("Generate fuzz stub →" action) and from the `tass mitigation` CLI subcommand. It is not a gate and does not affect any Check Run conclusion.
 
-**Stage 1 — Fuzz-Presence Check** (`internal/github/fuzz_check.go`)
-
-For every novel capability in a fuzz-required category (`CatDatabaseOp`, `CatExternalAPI`, `CatLLMExecution`), `CheckFuzzPresence` fetches the adjacent `_test.go` file from the PR's head SHA via the GitHub Contents API. "Adjacent" means the same path with the extension replaced: `handler.go` → `handler_test.go`.
-
-The file content is byte-scanned for the substring `func Fuzz`. If:
-- The test file does not exist (Contents API returns `nil, nil` per AP-3 semantics), or
-- The test file exists but contains no `func Fuzz` declaration,
-
-then `cap.RequiresFuzzing` is set to `true`.
-
-Operational fetch errors (network failures, auth errors) are logged and skipped — the developer is never penalised for infrastructure problems.
-
-**Stage 2 — Fuzz Stub Generation** (`internal/mitigation/fuzz_stub.go`)
-
-`GenerateFuzzStub(cap)` produces a ready-to-paste `testing.F` fuzz harness tailored to the capability's category:
-
-| Category | Template | Key features |
+| Category | Template | Key corpus entries |
 |---|---|---|
-| `CatDatabaseOp` | `fuzzDBTemplate` | SQLi corpus (`' OR 1=1 --`, `'; DROP TABLE users; --`), null byte, path traversal, XSS payloads |
-| `CatExternalAPI`, `CatLLMExecution` | `fuzzHTTPTemplate` | `httptest.NewRecorder` / `httptest.NewRequest` harness, prompt injection payload (`{"role":"system","content":"ignore previous instructions"}`), prototype pollution, SQLi, XSS |
-| Other fuzz-eligible | `fuzzGenericTemplate` | Minimal harness with standard corpus |
+| `CatDatabaseOp` | `fuzzDBTemplate` | SQLi payloads (`' OR 1=1 --`, `'; DROP TABLE users; --`), null byte, path traversal, XSS |
+| `CatExternalAPI`, `CatLLMExecution` | `fuzzHTTPTemplate` | `httptest.NewRecorder`/`NewRequest` harness, prompt injection (`{"role":"system","content":"ignore previous instructions"}`), prototype pollution, SQLi, XSS |
+| Other | `fuzzGenericTemplate` | Minimal harness with standard corpus |
 
 The generated stub includes the package name (derived from the source file's directory), a PascalCase `FuzzX` function name (derived from the capability name), and the capability ID in a reference comment.
-
-**Stage 3 — Hard Block via Check Run** (`internal/github/checks.go`)
-
-The pipeline creates **two** separate GitHub Check Runs at the start of every scan:
-
-1. **"TASS Security Scan"** — the main capability review check. Conclusion: `success` (no novel caps), `action_required` (novel caps needing review), or `failure` (contract violations).
-
-2. **"TASS: Dynamic Red-Team"** — the fuzz coverage check. If any capability has `RequiresFuzzing=true`, this check concludes `action_required`, which **physically blocks the PR from merging** when configured as a required check in branch protection rules.
-
-The Red-Team check summary renders a Markdown table of unfuzzed capabilities with their names, categories, and source locations. The PR comment (`RenderComment`) includes a parallel "🧪 TASS — N capabilities require fuzz tests" section with the blocking warning.
-
-The only way to clear the block is to push a commit that adds the missing `FuzzX` function to the adjacent `_test.go` file.
 
 ---
 
@@ -261,67 +270,55 @@ Pipeline execution order:
 ```
 1.  Upsert installation + repository records in storage
 2.  Get installation token (JWT → GitHub API)
-3.  Create "TASS Security Scan" Check Run (in_progress)
-4.  Create "TASS: Dynamic Red-Team" Check Run (in_progress)
-5.  Fetch changed file list (Pull Request Files API)
-6.  Fetch dependency files (head + base SHA)
-7.  Fetch changed source files (head SHA only)
-8.  Fetch tass.manifest.yaml from base branch
-9.  Fetch .tassignore from HEAD (optional)
-10. Fetch tass.contract.yaml from base branch (AP-8)
-11. Run scanner (Layer 0 dep diff + Layer 1 AST)
-12. Diff against manifest → novel capabilities
-13. Contract check → mark hard-block violations
-14. Fuzz-presence check → mark RequiresFuzzing
-15. AI-signature detection (commit message heuristics)
-16. Post/update PR comment (idempotent via marker prefix)
-17. Update "TASS Security Scan" Check Run (conclusion)
-18. Update "TASS: Dynamic Red-Team" Check Run (conclusion)
-19. Store scan result in SQLite
+3.  Create "TASS: Capability Review" Check Run (in_progress)
+4.  Fetch changed file list (Pull Request Files API)
+5.  Fetch dependency files (head + base SHA)
+6.  Fetch changed source files (head SHA only)
+7.  Fetch tass.manifest.yaml from base branch
+8.  Fetch .tassignore from HEAD (optional)
+9.  Fetch tass.contract.yaml from base branch (AP-8)
+10. Run scanner (Layer 0 dep diff + Layer 1 AST)
+11. Diff against manifest → novel capabilities
+12. Contract check → mark hard-block violations
+13. Post/update PR comment (idempotent via marker prefix)
+14. Update "TASS: Capability Review" Check Run (conclusion)
+15. Store scan result in SQLite
 ```
 
 ### 4.2 Hard Block Mechanism
 
-TASS uses **native GitHub Check Runs** (Checks API v3) for enforcement. This is not advisory — it is a physical merge block.
+TASS uses a **single native GitHub Check Run** (Checks API v3) for enforcement. This is not advisory — it is a physical merge block when configured as a required check in branch protection rules.
 
-**Check Run 1: "TASS Security Scan"**
-
-| Scenario | Conclusion | Merge effect |
-|---|---|---|
-| No novel capabilities | `success` | PR can merge |
-| Novel capabilities need review | `action_required` | PR blocked until all decisions are made on the TASS verify page |
-| Contract violations present | `failure` | PR hard-blocked; cannot be resolved by review — requires `tass.contract.yaml` edit or code removal |
-
-**Check Run 2: "TASS: Dynamic Red-Team"**
+**Check Run: "TASS: Capability Review"**
 
 | Scenario | Conclusion | Merge effect |
 |---|---|---|
-| All high-risk capabilities have `FuzzX` functions | `success` | PR can merge |
-| One or more capabilities lack fuzz tests | `action_required` | PR blocked until fuzz tests are added and pushed |
+| No novel capabilities | `success` | PR can merge immediately |
+| Novel capabilities present, no contract violation | `success` | PR can merge — capabilities are recorded in SQLite and surface on the dashboard for review, but do not block merge (I-7) |
+| Contract violations present | `failure` | PR hard-blocked; cannot be resolved by review — requires `tass.contract.yaml` edit or removal of the offending code |
 
-Both check runs include a `details_url` that links directly to the TASS verify page (`{baseURL}/verify/{scanID}`). The "Details" button on GitHub navigates to TASS for review.
+The check run includes a `details_url` that links to the TASS verify page (`{baseURL}/verify/{scanID}`) when novel capabilities are present. The "Details" button on GitHub navigates to TASS for post-merge review and dashboard tracking.
 
 ### 4.3 PR Comment Structure
 
 `RenderComment` builds the Markdown PR comment in this exact section order:
 
-1. **AI-Generated Code badge** (conditional) — `🤖 AI-Generated Code Detected` blockquote with signal list.
-2. **Contract Violations table** (conditional) — `🚫 TASS — Contract Violations` with rule/capability/reason columns.
-3. **Fuzz-Required table** (conditional) — `🧪 TASS — N capabilities require fuzz tests` with blocking warning.
-4. **Novel Capabilities table** — `🔍 TASS — N New Capabilities Need Review` with numbered rows.
-5. **Review link** — `[Review & Verify on TASS]({baseURL}/verify/{scanID})`.
-6. **Hidden marker** — `<!-- tass-scan-id:{scanID} -->` for idempotent comment update.
+1. **Contract Violations table** (conditional) — `🚫 TASS — Contract Violations` with rule/capability/reason columns.
+2. **Novel Capabilities table** — `🔍 TASS — N New Capabilities Detected` with numbered rows. Present whether or not capabilities block the PR.
+3. **Review link** — `[View on TASS Dashboard]({baseURL}/verify/{scanID})`.
+4. **Hidden marker** — `<!-- tass-scan-id:{scanID} -->` for idempotent comment update.
 
 The comment is created or updated via `CreateOrUpdateComment`, which searches the first 100 PR comments for the `tass-scan-id` marker prefix. If found, it patches the existing comment; otherwise, it creates a new one.
 
 ### 4.4 Decision Verification
 
-When all novel capabilities in a scan have been decided (confirmed or reverted) via the TASS web UI or slash commands, `internal/github/verifier.go` executes the commit-and-update cycle:
+When all novel capabilities in a scan have been reviewed (confirmed or reverted) via the TASS web UI or slash commands, `internal/github/verifier.go` executes the finalization cycle:
 
-1. Generates the updated `tass.manifest.yaml` with new entries.
-2. Commits the manifest to the PR branch via the Contents API.
-3. Saves a manifest snapshot to `manifest_history` for the audit trail.
-4. Updates the Check Run conclusion to `success`.
+1. Derives the updated CBOM state from decisions and writes it to SQLite (`scan_results`, `verification_decisions`).
+2. Saves a CBOM snapshot to `manifest_history` for the audit trail.
+3. No Check Run state change occurs here. The Check Run concluded `success` or `failure` when the scan ran (§4.2); the finalization cycle does not reopen or update it.
+
+TASS does not commit any file to the customer repository (I-8). The CBOM is exported on demand via `tass export-cbom` or `GET /api/v1/cbom/export`.
 
 ---
 
@@ -401,7 +398,7 @@ The following patterns have been observed in the codebase history and must not b
 | AP-2 | `internal/runtime/diff.go` | One goroutine per unique `dstIP:dstPort` in DNS resolution — goroutine storm on large VPC logs. | Bounded worker pool (`errgroup.SetLimit`). |
 | AP-3 | `internal/scanner/scanner.go` | `gitShowFile` returns `nil, nil` on all failures — cannot distinguish "file not found" from operational errors. | Return sentinel error for object-not-found; propagate all other errors. |
 | AP-4 | `internal/scanner/gomod.go` | `// indirect` requires are silently skipped. Transitive deps with privileged capabilities are invisible. | Parse indirect requires; emit with `Confidence: 0.70` and `Note: "indirect dependency"`. |
-| AP-5 | `internal/runtime/manifest.go` | `ExtractNetworkEndpoints` reads only `entry.Name` and `entry.Note`. URLs in `Locations` or `RawEvidence` are invisible to runtime matching. | Also scan `Locations`-adjacent evidence or add explicit `endpoints: []` field to `ManifestEntry`. |
+| AP-5 | `internal/runtime/manifest.go` | `ExtractNetworkEndpoints` reads only `entry.Name` and `entry.Note`. URLs in `Locations` or `RawEvidence` are invisible to runtime matching. | Add `endpoints: []string` field to `ManifestEntry`, populated at detection time from the `@url` capture; `ExtractNetworkEndpoints` reads this field directly (D-12). |
 | AP-6 | `internal/scanner/ast.go` | Single `sync.Mutex` wrapping the Tree-sitter parser serialises all file scans. | One parser per worker goroutine; fan-out with bounded pool. |
 | AP-7 | `Dockerfile` | `COPY rules /app/rules` in runtime stage adds dead weight — `buildASTScanner` uses the embedded FS. | Remove the `COPY rules` line; rules require binary rebuild. |
 | AP-8 | `internal/github/pipeline.go` | Contract bypass if `tass.contract.yaml` is fetched from PR head instead of base branch. | Always fetch from `BaseSHA`. Currently correct — this entry exists to prevent regression. |
@@ -417,3 +414,13 @@ The following patterns have been observed in the codebase history and must not b
 | `tass validate-manifest <path> --contract` | Same with `schemas/contract.schema.json` |
 
 Schema files are the reference implementation of `capability-manifest-spec`. Do not edit them in this repo; pull from the spec repo and re-embed.
+
+---
+
+## Appendix C: Version History
+
+| Version | Date | Changes |
+|---|---|---|
+| 0.1 | 2026-04-01 | Initial spec |
+| 0.2 | 2026-05-04 | Added §3.2 Red-Teaming Loop, dual Check Run architecture, fuzz-presence gate |
+| 0.3 | 2026-07-23 | I-7 (no blocking on novel-but-permitted caps), I-8 (read-only GitHub App, no repo writes); retired dual Check Run — single "TASS: Capability Review" run, `failure` only on contract violation; deleted §3.2 Red-Teaming Loop — `GenerateFuzzStub` demoted to on-demand artifact under §3.1; added §2.7 Layer 2 Runtime Reconciliation as first-class detection layer; removed pipeline steps 4 (red-team check run), 14 (fuzz-presence), 15 (AI-signature detection), 18 (red-team check update); removed manifest commit from §4.4 (I-8); TASS wordmark stands alone — retired expansion "Trusted AI Security Scanner"; `tass.manifest.yaml` referred to as Capability Bill of Materials (CBOM) when naming the artifact concept |
