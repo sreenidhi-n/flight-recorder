@@ -1,6 +1,6 @@
-name: 'TASS Security Scan'
-description: 'Scan pull requests for newly introduced capabilities in AI-generated code. No code leaves your infrastructure.'
-author: 'TASS Security'
+name: 'TASS Capability Review'
+description: 'Review pull requests for newly introduced capabilities. No code leaves your infrastructure.'
+author: 'TASS'
 
 branding:
   icon: 'shield'

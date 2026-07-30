@@ -63,6 +63,25 @@ func runServe(args []string) error {
 	}
 	defer store.Close()
 
+	// Prune stale base cap cache entries (J-1). Run once at startup; entries older
+	// than 30 days are deleted. Non-fatal: a full cache is preferable to an abort.
+	if pruneErr := store.PruneBaseCapCache(context.Background(), 30*24*time.Hour); pruneErr != nil {
+		slog.Warn("serve: base cap cache prune failed (non-fatal)", "error", pruneErr)
+	} else {
+		slog.Info("serve: base cap cache pruned")
+	}
+
+	// Sweep stale in_progress baselines (T-14b). Any baseline with no progress
+	// for 10+ minutes is assumed failed; reset to unclaimed-pending and re-dispatch.
+	// Runs once at startup — the natural recovery point after a crash.
+	var staleRepoIDs []int64
+	if staleIDs, sweepErr := store.SweepStaleBaselines(context.Background(), 10*time.Minute); sweepErr != nil {
+		slog.Warn("serve: stale baseline sweep failed (non-fatal)", "error", sweepErr)
+	} else if len(staleIDs) > 0 {
+		slog.Info("serve: found stale baselines to restart", "count", len(staleIDs))
+		staleRepoIDs = staleIDs
+	}
+
 	// --- GitHub App ---
 	cfg, err := gh.ConfigFromEnv()
 	if err != nil {
@@ -131,6 +150,18 @@ func runServe(args []string) error {
 	pipeline := gh.NewPipeline(app, sc, store, baseURL)
 	firstRun := gh.NewFirstRunPipeline(app, sc, store, baseURL)
 
+	// Re-dispatch baselines that were stale at startup (T-14b sweep).
+	for _, repoID := range staleRepoIDs {
+		repo, err := store.GetRepository(context.Background(), repoID)
+		if err != nil || repo == nil {
+			slog.Warn("serve: stale baseline re-dispatch: repo not found", "repo_id", repoID)
+			continue
+		}
+		inst := gh.InstallationRepo{ID: repo.ID, FullName: repo.FullName}
+		firstRun.DispatchBaseline(repo.InstallationID, inst)
+		slog.Info("serve: re-dispatched stale baseline", "repo", repo.FullName)
+	}
+
 	// --- Verification decision engine ---
 	verifier := gh.NewVerifier(app, store, baseURL)
 
@@ -138,7 +169,8 @@ func runServe(args []string) error {
 	slashHandler := gh.NewSlashCommandHandler(app, store, verifier, rbacCache)
 	webhookHandler := gh.NewHandler(app, store, pipeline.ScanFunc()).
 		WithFirstRun(firstRun).
-		WithSlashCommands(slashHandler)
+		WithSlashCommands(slashHandler).
+		WithVerifier(verifier)
 
 	verifyHandler := server.NewVerifyHandler(verifier)
 
@@ -167,7 +199,8 @@ func runServe(args []string) error {
 	graphMitigationHandler := ui.NewGraphMitigationHandler(sessions)
 	apiGraphHandler := ui.NewApiGraphHandler(store, sessions, rbacCache, fetchPerm)
 	docsHandler := ui.NewDocsHandler(sessions)
-	setupHandler := ui.NewSetupHandler(store, sessions)
+	pendingListHandler := ui.NewPendingListHandler(store, sessions)
+	setupHandler := ui.NewSetupHandler(store, sessions, firstRun)
 
 	// --- HTTP server ---
 	rawMux := server.BuildMux(server.Handlers{
@@ -191,7 +224,12 @@ func runServe(args []string) error {
 		Graph:           server.RequireAuthMiddleware(sessions, graphHandler),
 		GraphMitigation: server.RequireAuthMiddleware(sessions, graphMitigationHandler),
 		APIGraph:        server.RequireAuthMiddleware(sessions, apiGraphHandler),
+		APIFuzzStub:     server.NewFuzzStubHandler(store),
+		APIMitigation:   server.NewMitigationHandler(store),
+		APIUnreviewed:   server.RequireAuthMiddleware(sessions, server.NewUnreviewedHandler(store, sessions)),
+		APICBOM:         server.RequireAuthMiddleware(sessions, server.NewCBOMHandler(store)),
 		Docs:            docsHandler,
+		PendingList:  server.RequireAuthMiddleware(sessions, pendingListHandler),
 		Setup:         setupHandler,
 		Static:        ui.StaticHandler(),
 		OAuthStart:    http.HandlerFunc(oauthHandler.HandleStart),

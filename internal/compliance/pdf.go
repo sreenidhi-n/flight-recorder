@@ -71,7 +71,7 @@ func renderPDF(r *Report) ([]byte, error) {
 		chainRow[1] = "BROKEN"
 	}
 	rows = append(rows, chainRow)
-	p.table(rows, []float64{120, 65})
+	p.table(rows, []float64{110, 70})
 
 	// 2. Detected Capabilities
 	p.sectionHeader("2. Detected Capabilities")
@@ -84,7 +84,7 @@ func renderPDF(r *Report) ([]byte, error) {
 				shortID(c.ID), c.Name, c.Category, c.Decision, c.ConfirmedBy,
 			})
 		}
-		p.table(rows, []float64{40, 60, 35, 25, 30})
+		p.table(rows, []float64{35, 58, 32, 25, 30})
 	}
 
 	// 3. Control Coverage Matrix
@@ -124,7 +124,7 @@ func renderPDF(r *Report) ([]byte, error) {
 	for _, tc := range d.TassControls {
 		rows2 = append(rows2, []string{tc.Name, tc.ImplementedBy, controlRefsSummary(tc.ControlRefs)})
 	}
-	p.table(rows2, []float64{45, 65, 80})
+	p.table(rows2, []float64{45, 65, 70})
 
 	// 6. Audit Chain Attestation
 	p.sectionHeader("6. Audit Chain Attestation")
@@ -145,7 +145,7 @@ func renderPDF(r *Report) ([]byte, error) {
 	for _, fv := range d.FrameworkVersions {
 		fvRows = append(fvRows, []string{fv.Key, fv.Name, fv.Authority})
 	}
-	p.table(fvRows, []float64{30, 120, 40})
+	p.table(fvRows, []float64{30, 110, 40})
 
 	return p.end()
 }
@@ -201,9 +201,9 @@ func (p *pdfWriter) emit(cmd string) {
 
 func (p *pdfWriter) setFont(name string, size float64) {
 	p.curFont = name
-	p.curSize = size
+	p.curSize = size // size is in points, not mm
 	fn := fontAlias(name)
-	p.emit(fmt.Sprintf("BT /F%s %.1f Tf ET\n", fn, mmToPt(size)))
+	p.emit(fmt.Sprintf("BT /F%s %.1f Tf ET\n", fn, size))
 }
 
 func (p *pdfWriter) setTextColor(r, g, b float64) {
@@ -215,7 +215,7 @@ func (p *pdfWriter) text(x, y float64, s string) {
 	fn := fontAlias(p.curFont)
 	ypt := pageYToPt(p.pageH, y)
 	p.emit(fmt.Sprintf("BT /F%s %.1f Tf %.3f %.3f %.3f rg %.3f %.3f Td (%s) Tj ET\n",
-		fn, mmToPt(p.curSize), p.txR, p.txG, p.txB, mmToPt(x), ypt, s))
+		fn, p.curSize, p.txR, p.txG, p.txB, mmToPt(x), ypt, s))
 }
 
 func (p *pdfWriter) setY(y float64) {
@@ -280,34 +280,46 @@ func (p *pdfWriter) table(rows [][]string, colWidths []float64) {
 	if len(rows) == 0 {
 		return
 	}
-	rowH := 6.5
+	rowH := 7.0
+	totalW := 0.0
+	for _, w := range colWidths {
+		totalW += w
+	}
 	for ri, row := range rows {
 		if p.y+rowH > p.pageH-p.margin-5 {
 			p.addPage()
 		}
-		// Header row background
 		if ri == 0 {
-			totalW := 0.0
-			for _, w := range colWidths {
-				totalW += w
-			}
-			p.colorRect(p.margin, p.y, totalW, rowH, 0.90, 0.90, 0.90)
+			// Header: dark grey background
+			p.colorRect(p.margin, p.y, totalW, rowH, 0.20, 0.20, 0.20)
 			p.setFont("Helvetica-Bold", 8)
+			p.setTextColor(1, 1, 1)
 		} else {
+			// Alternate row shading
+			if ri%2 == 0 {
+				p.colorRect(p.margin, p.y, totalW, rowH, 0.96, 0.96, 0.96)
+			}
 			p.setFont("Helvetica", 8)
+			p.setTextColor(0, 0, 0)
 		}
-		p.setTextColor(0, 0, 0)
 		x := p.margin
 		for ci, cell := range row {
 			if ci >= len(colWidths) {
 				break
 			}
-			p.text(x+1, p.y+4.5, truncate(cell, int(colWidths[ci]/2.2)))
+			maxChars := int(colWidths[ci] / 2.0)
+			if maxChars < 3 {
+				maxChars = 3
+			}
+			p.text(x+1.5, p.y+5.0, truncate(cell, maxChars))
 			x += colWidths[ci]
 		}
+		// Bottom border line for each row
+		p.setTextColor(0, 0, 0)
+		p.hline(p.margin, p.y+rowH, totalW)
 		p.setY(p.y + rowH)
 	}
-	p.setY(p.y + 3)
+	p.setY(p.y + 4)
 }
 
 func (p *pdfWriter) end() ([]byte, error) {

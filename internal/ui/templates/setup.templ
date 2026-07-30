@@ -1,77 +1,103 @@
 package templates
 
-// SetupRepo represents one repo that received a manifest PR.
+// SetupRepo represents one repo processed during the firstrun scan.
 type SetupRepo struct {
 	FullName string
-	PRURL    string
+	PRURL    string // empty if manifest already existed (skipped) or scan failed
 }
 
-// Setup is shown after GitHub App installation completes.
+// Setup is shown after GitHub App installation, or when "Test onboarding" is clicked.
 templ Setup(login, avatar, orgName string, repos []SetupRepo) {
-	@Page("App Installed!", login, avatar) {
-		<hgroup>
-			<h2>✅ TASS is installed on { orgName }!</h2>
-			<p>We've opened a manifest PR on each of your selected repositories.</p>
-		</hgroup>
+	@Page("Onboarding", NavData{Login: login, Avatar: avatar}) {
+		<div class="page-header">
+			<div>
+				<h2>TASS is active on { orgName }</h2>
+				<p>Initial manifest scan complete.</p>
+			</div>
+		</div>
 
-		<section>
-			<h3>What just happened?</h3>
-			<p>
+		<div class="docs-section">
+			<div class="section-title">What happened</div>
+			<p class="docs-prose">
 				TASS scanned the default branch of each repository and generated an initial
-				<code>tass.manifest.yaml</code> — a behavioral snapshot of what your code can currently do.
-				We've opened a pull request on each repo so your team can review and merge it.
+				<code>tass.manifest.yaml</code> — a behavioral snapshot of every capability
+				your codebase currently exercises. Repos that already had a manifest were skipped.
 			</p>
-			<p>
+			<p class="docs-prose">
 				Once the manifest PR is merged, TASS will automatically scan every future pull
-				request and flag any new capabilities introduced by your code.
+				request and flag any new capabilities for <strong>Confirm</strong> or <strong>Revert</strong> review.
 			</p>
-		</section>
+		</div>
 
 		if len(repos) > 0 {
-			<section>
-				<h3>Manifest PRs Opened</h3>
-				<ul>
-					for _, r := range repos {
-						<li>
-							<strong>{ r.FullName }</strong>
-							if r.PRURL != "" {
-								— <a href={ templ.SafeURL(r.PRURL) } target="_blank">Review manifest PR ↗</a>
-							} else {
-								— scanning in progress…
+			<div class="docs-section">
+				<div class="section-title">Repository results</div>
+				<div class="table-wrap">
+					<table class="data-table">
+						<thead>
+							<tr><th>Repository</th><th>Status</th></tr>
+						</thead>
+						<tbody>
+							for _, r := range repos {
+								<tr>
+									<td class="mono" style="font-size:13px">{ r.FullName }</td>
+									<td>
+										if r.PRURL != "" {
+											<a href={ templ.SafeURL(r.PRURL) } target="_blank" style="color:var(--blue)">Review manifest PR ↗</a>
+										} else {
+											<span style="color:var(--text-muted)">Manifest already exists — no PR needed</span>
+										}
+									</td>
+								</tr>
 							}
-						</li>
-					}
-				</ul>
-			</section>
+						</tbody>
+					</table>
+				</div>
+			</div>
+		} else {
+			<div class="docs-section">
+				<p class="docs-prose" style="color:var(--text-muted)">
+					No repositories found for this installation. Install the GitHub App on a repository first —
+					the webhook will fire automatically and open a setup PR.
+				</p>
+			</div>
 		}
 
-		<a href="/dashboard" role="button">Go to Dashboard →</a>
+		<div style="margin-top:24px">
+			<a href="/dashboard" class="btn">Go to Dashboard →</a>
+		</div>
 	}
 }
 
 // NoManifest is shown when a PR is opened on a repo without tass.manifest.yaml.
 templ NoManifest(login, avatar, repoFullName string) {
-	@Page("Setup Required", login, avatar) {
-		<hgroup>
-			<h2>⚠️ No manifest found</h2>
-			<p>{ repoFullName } doesn't have a <code>tass.manifest.yaml</code> yet.</p>
-		</hgroup>
-		<p>
-			TASS needs a baseline manifest before it can diff for new capabilities.
-			An initial manifest PR will be opened on your repository shortly — merge it
-			to activate scanning on future PRs.
-		</p>
-		<a href="/dashboard">← Back to Dashboard</a>
+	@Page("Setup Required", NavData{Login: login, Avatar: avatar}) {
+		<div class="page-header">
+			<div>
+				<h2>No manifest found</h2>
+				<p>{ repoFullName } does not have a <code>tass.manifest.yaml</code> yet.</p>
+			</div>
+		</div>
+		<div class="docs-section">
+			<p class="docs-prose">
+				TASS needs a baseline manifest before it can diff new capabilities.
+				An initial manifest PR will be opened on your repository shortly — merge it
+				to activate scanning on future PRs.
+			</p>
+			<p style="margin-top:16px"><a href="/dashboard" class="btn">Back to Dashboard</a></p>
+		</div>
 	}
 }
 
 // Error renders a simple error page.
 templ ErrorPage(login, avatar, message string) {
-	@Page("Error", login, avatar) {
-		<hgroup>
-			<h2>Something went wrong</h2>
-			<p>{ message }</p>
-		</hgroup>
-		<a href="/">← Home</a>
+	@Page("Error", NavData{Login: login, Avatar: avatar}) {
+		<div class="page-header">
+			<div>
+				<h2>Something went wrong</h2>
+				<p>{ message }</p>
+			</div>
+		</div>
+		<p><a href="/" class="btn">Home</a></p>
 	}
 }

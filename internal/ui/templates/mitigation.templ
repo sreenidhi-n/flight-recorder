@@ -12,13 +12,14 @@ type MitigationPageData struct {
 	RepoFullName string
 	PRNumber     int
 	PRBranch     string
+	Nav          NavData
 	Login        string
 	Avatar       string
 }
 
 // MitigationPage renders the 1-click GitOps mitigation UI.
 templ MitigationPage(d MitigationPageData) {
-	@Page("Mitigation — "+d.ScanID, d.Login, d.Avatar) {
+	@Page("Mitigation — "+d.ScanID, d.Nav) {
 		<div class="section-header" style="margin-bottom: 24px;">
 			<h1 style="font-size: 20px; font-weight: 600;">Generate Mitigations</h1>
 			<p style="color: var(--fg2); margin-top: 4px;">

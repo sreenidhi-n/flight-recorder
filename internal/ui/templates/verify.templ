@@ -7,23 +7,23 @@ import (
 	"github.com/tass-security/tass/pkg/contracts"
 )
 
-// categoryBadgeClass returns the CSS class suffix for a capability badge pill.
+// categoryBadgeClass returns the full CSS class for a solid-filled capability badge.
 func categoryBadgeClass(cat contracts.CapCategory) string {
 	switch cat {
 	case contracts.CatExternalDep:
-		return "dep"
+		return "cap-badge--dependency"
 	case contracts.CatExternalAPI:
-		return "net"
+		return "cap-badge--network"
 	case contracts.CatNetworkAccess:
-		return "net"
+		return "cap-badge--network"
 	case contracts.CatDatabaseOp:
-		return "db"
+		return "cap-badge--database"
 	case contracts.CatFileSystem:
-		return "fs"
+		return "cap-badge--filesystem"
 	case contracts.CatPrivilege:
-		return "priv"
+		return "cap-badge--privilege"
 	default:
-		return "net"
+		return "cap-badge--network"
 	}
 }
 
@@ -50,7 +50,7 @@ func categoryLabel(cat contracts.CapCategory) string {
 // CategoryBadge renders a colored capability category pill.
 // Used by verify, mitigation, and simulation templates.
 templ CategoryBadge(cat contracts.CapCategory) {
-	<span class={ "cap-badge " + categoryBadgeClass(cat) }>{ categoryLabel(cat) }</span>
+	<span class={ categoryBadgeClass(cat) }>{ categoryLabel(cat) }</span>
 }
 
 // cleanEvidence strips ALL CAPS label lines and "TASS Agent:" prefixes,
@@ -80,6 +80,7 @@ func cleanEvidence(raw string) string {
 type VerifyPageData struct {
 	Scan            *storage.ScanResult
 	Decisions       map[string]storage.VerificationDecision // capID → decision
+	Nav             NavData
 	Login           string
 	Avatar          string
 	BaseURL         string
@@ -92,7 +93,7 @@ type VerifyPageData struct {
 
 // Verify renders the main verification page for a single scan.
 templ Verify(d VerifyPageData) {
-	@Page(fmt.Sprintf("PR #%d — Verify", d.Scan.PRNumber), d.Login, d.Avatar) {
+	@Page(fmt.Sprintf("PR #%d — Verify", d.Scan.PRNumber), d.Nav) {
 		<div class="verify-header">
 			<div class="verify-header-left">
 				<div class="verify-breadcrumb">{ d.RepoName } / PR #{ fmt.Sprintf("%d", d.Scan.PRNumber) } / Pending Review</div>
@@ -139,68 +140,69 @@ templ CapabilityCard(cap contracts.Capability, dec storage.VerificationDecision,
 		id={ "cap-" + safeID(cap.ID) }
 		class={ cardClass(dec) }
 	>
-		<div class="cap-row">
-			<div class="cap-left">
-				<div class={ "cap-badge " + categoryBadgeClass(cap.Category) }>{ categoryLabel(cap.Category) }</div>
-				<div class="cap-name">{ cap.Name }</div>
-				if cap.Location.File != "" {
-					<div class="cap-loc">
-						{ cap.Location.File }
-						if cap.Location.Line > 0 {
-							:{ fmt.Sprintf("%d", cap.Location.Line) }
-						}
-						· { string(cap.Source) }
-					</div>
-				}
-				if cleanEvidence(cap.RawEvidence) != "" {
-					<div class="cap-evidence-block">{ cleanEvidence(cap.RawEvidence) }</div>
-				}
-			</div>
-			if dec.ID == "" {
-				if !readOnly {
-					<div class="cap-actions">
-						<input
-							type="text"
-							id={ "note-" + safeID(cap.ID) }
-							name="justification"
-							placeholder="Optional note…"
-							style="font-size:12px;padding:4px 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);color:var(--fg);width:180px"
-						/>
-						<div class="cap-buttons">
-							<button
-								hx-post="/ui/verify"
-								hx-include={ "#note-" + safeID(cap.ID) }
-								hx-vals={ fmt.Sprintf(`{"scan_id":%q,"capability_id":%q,"decision":"revert"}`, scanID, cap.ID) }
-								hx-target={ "#cap-" + safeID(cap.ID) }
-								hx-swap="outerHTML"
-								class="btn btn-revert-outline"
-							>Revert</button>
-							<button
-								hx-post="/ui/verify"
-								hx-include={ "#note-" + safeID(cap.ID) }
-								hx-vals={ fmt.Sprintf(`{"scan_id":%q,"capability_id":%q,"decision":"confirm"}`, scanID, cap.ID) }
-								hx-target={ "#cap-" + safeID(cap.ID) }
-								hx-swap="outerHTML"
-								class="btn btn-confirm-dark"
-							>Confirm</button>
-						</div>
-						<div class="ledger-note">Decisions are logged and cannot be undone without an audit trail.</div>
-					</div>
-				}
-			} else {
-				if string(dec.Decision) == "confirm" {
-					<div class="decided-label">
-						<svg width="14" height="14" viewBox="0 0 16 16" fill="var(--green)"><path d="M8 0a8 8 0 110 16A8 8 0 018 0zm3.78 5.22a.75.75 0 00-1.06 0L7 8.94 5.28 7.22a.75.75 0 00-1.06 1.06l2.25 2.25a.75.75 0 001.06 0l4.25-4.25a.75.75 0 000-1.06z"></path></svg>
-						Confirmed by @{ dec.DecidedBy }
-					</div>
-				} else {
-					<div class="decided-label">
-						<svg width="14" height="14" viewBox="0 0 16 16" fill="var(--orange)"><path d="M8 0a8 8 0 110 16A8 8 0 018 0zM5.72 5.72a.75.75 0 011.06 0L8 6.94l1.22-1.22a.75.75 0 111.06 1.06L9.06 8l1.22 1.22a.75.75 0 11-1.06 1.06L8 9.06l-1.22 1.22a.75.75 0 01-1.06-1.06L6.94 8 5.72 6.78a.75.75 0 010-1.06z"></path></svg>
-						Reverted by @{ dec.DecidedBy }
-					</div>
-				}
-			}
+		<div class="cap-card-header">
+			<span class={ categoryBadgeClass(cap.Category) }>{ categoryLabel(cap.Category) }</span>
+			<span class="cap-card-id">{ cap.Name }</span>
 		</div>
+		if cap.Location.File != "" {
+			<div class="cap-card-meta">
+				<span class="cap-card-path">
+					{ cap.Location.File }
+					if cap.Location.Line > 0 {
+						:{ fmt.Sprintf("%d", cap.Location.Line) }
+					}
+					if string(cap.Source) != "" {
+						· { string(cap.Source) }
+					}
+				</span>
+			</div>
+		}
+		if cleanEvidence(cap.RawEvidence) != "" {
+			<div class="cap-reason">{ cleanEvidence(cap.RawEvidence) }</div>
+		}
+		if dec.ID == "" {
+			if !readOnly {
+				<textarea
+					id={ "note-" + safeID(cap.ID) }
+					name="justification"
+					placeholder="Optional justification note…"
+					class="justification-input"
+				></textarea>
+				<div class="action-footer">
+					<div class="ledger-note">Decisions are logged and cannot be undone without an audit trail.</div>
+					<div class="action-btns">
+						<button
+							hx-post="/ui/verify"
+							hx-include={ "#note-" + safeID(cap.ID) }
+							hx-vals={ fmt.Sprintf(`{"scan_id":%q,"capability_id":%q,"decision":"revert"}`, scanID, cap.ID) }
+							hx-target={ "#cap-" + safeID(cap.ID) }
+							hx-swap="outerHTML"
+							class="btn-revert"
+						>Revert</button>
+						<button
+							hx-post="/ui/verify"
+							hx-include={ "#note-" + safeID(cap.ID) }
+							hx-vals={ fmt.Sprintf(`{"scan_id":%q,"capability_id":%q,"decision":"confirm"}`, scanID, cap.ID) }
+							hx-target={ "#cap-" + safeID(cap.ID) }
+							hx-swap="outerHTML"
+							class="btn-confirm"
+						>Confirm</button>
+					</div>
+				</div>
+			}
+		} else {
+			if string(dec.Decision) == "confirm" {
+				<div class="decided-label">
+					<svg width="14" height="14" viewBox="0 0 16 16" fill="var(--green)"><path d="M8 0a8 8 0 110 16A8 8 0 018 0zm3.78 5.22a.75.75 0 00-1.06 0L7 8.94 5.28 7.22a.75.75 0 00-1.06 1.06l2.25 2.25a.75.75 0 001.06 0l4.25-4.25a.75.75 0 000-1.06z"></path></svg>
+					Confirmed by @{ dec.DecidedBy }
+				</div>
+			} else {
+				<div class="decided-label">
+					<svg width="14" height="14" viewBox="0 0 16 16" fill="var(--crimson)"><path d="M8 0a8 8 0 110 16A8 8 0 018 0zM5.72 5.72a.75.75 0 011.06 0L8 6.94l1.22-1.22a.75.75 0 111.06 1.06L9.06 8l1.22 1.22a.75.75 0 11-1.06 1.06L8 9.06l-1.22 1.22a.75.75 0 01-1.06-1.06L6.94 8 5.72 6.78a.75.75 0 010-1.06z"></path></svg>
+					Reverted by @{ dec.DecidedBy }
+				</div>
+			}
+		}
 	</div>
 }
 
@@ -259,4 +261,60 @@ func plural(n int, singular, pluralForm string) string {
 		return singular
 	}
 	return pluralForm
+}
+
+// PendingListPageData bundles everything for the /pending queue page.
+type PendingListPageData struct {
+	Nav   NavData
+	Scans []storage.RecentScan
+}
+
+// PendingListPage renders the pending scan queue — all PRs awaiting capability decisions.
+templ PendingListPage(d PendingListPageData) {
+	@Page("Pending Reviews", d.Nav) {
+		<div class="page-header">
+			<div>
+				<h2>Pending Reviews</h2>
+				<p>Pull requests with novel capabilities awaiting your decision</p>
+			</div>
+		</div>
+		if len(d.Scans) == 0 {
+			<div class="card" style="padding:48px 24px;text-align:center;color:var(--text-secondary)">
+				<div style="font-size:32px;margin-bottom:12px">✓</div>
+				<div style="font-size:15px;font-weight:600;color:var(--text-primary)">All caught up</div>
+				<div style="font-size:13px;margin-top:4px">No pending capability reviews</div>
+			</div>
+		} else {
+			<div class="table-wrap">
+				<table class="data-table">
+					<thead>
+						<tr>
+							<th>REPOSITORY</th>
+							<th>PULL REQUEST</th>
+							<th>BRANCH</th>
+							<th>CAPABILITIES</th>
+							<th>SCANNED AT</th>
+							<th></th>
+						</tr>
+					</thead>
+					<tbody>
+						for _, s := range d.Scans {
+							<tr>
+								<td style="font-size:12px;color:var(--text-secondary)">{ s.FullName }</td>
+								<td style="font-weight:500">PR #{ fmt.Sprintf("%d", s.PRNumber) }</td>
+								<td class="mono" style="font-size:12px;color:var(--text-secondary)">{ s.HeadBranch }</td>
+								<td>
+									<span class="status-badge status-badge--warn">{ fmt.Sprintf("%d", s.NovelCount) } new</span>
+								</td>
+								<td style="font-size:12px;color:var(--text-secondary)">{ s.ScannedAt.UTC().Format("Jan 2, 2006 15:04") }</td>
+								<td>
+									<a href={ templ.SafeURL("/verify/" + s.ID) } class="btn" style="font-size:12px;padding:4px 12px">Review →</a>
+								</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+			</div>
+		}
+	}
 }

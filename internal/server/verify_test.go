@@ -142,6 +142,15 @@ func (m *serverMemStore) GetManifestVersion(_ context.Context, _ int64) (int, st
 func (m *serverMemStore) GetDecisionHistory(_ context.Context, _ int64, _, _, _ string, _ int, _ time.Time, _ string) ([]storage.CapabilityDecisionRow, bool, error) {
 	return nil, false, nil
 }
+func (m *serverMemStore) GetReviewCoverageForInstallation(_ context.Context, _ int64) (int, int, error) {
+	return 0, 0, nil
+}
+func (m *serverMemStore) GetRubberStampRiskForInstallation(_ context.Context, _ int64) (float64, error) {
+	return 0, nil
+}
+func (m *serverMemStore) GetDecisionHistoryForInstallation(_ context.Context, _ int64, _, _, _ string, _ int, _ time.Time, _ string) ([]storage.CapabilityDecisionRow, bool, error) {
+	return nil, false, nil
+}
 func (m *serverMemStore) SetFirstScanAt(_ context.Context, _ int64, _ time.Time) error { return nil }
 func (m *serverMemStore) SetColdStartNudgeSentAt(_ context.Context, _ int64, _ time.Time) error {
 	return nil
@@ -149,6 +158,146 @@ func (m *serverMemStore) SetColdStartNudgeSentAt(_ context.Context, _ int64, _ t
 func (m *serverMemStore) GetOnboardingState(_ context.Context, _ int64) (storage.OnboardingState, error) {
 	return storage.OnboardingState{}, nil
 }
+func (m *serverMemStore) CountPendingScans(_ context.Context, _ int64) int { return 0 }
+func (m *serverMemStore) GetBaseCapCache(_ context.Context, _ int64, _, _, _ string) ([]string, bool) {
+	return nil, false
+}
+func (m *serverMemStore) PutBaseCapCache(_ context.Context, _ int64, _, _, _ string, _ []string) error {
+	return nil
+}
+func (m *serverMemStore) PruneBaseCapCache(_ context.Context, _ time.Duration) error { return nil }
+func (m *serverMemStore) GetCapabilityByID(_ context.Context, _ string, _ string) (*contracts.Capability, error) {
+	return nil, nil
+}
+func (m *serverMemStore) PopulateCRS(_ context.Context, _ int64, _ string, _ []contracts.Capability, _ string) error {
+	return nil
+}
+func (m *serverMemStore) GetCRSByCaps(_ context.Context, _ int64, _ []string) (map[string]storage.CRSRow, error) {
+	return nil, nil
+}
+func (m *serverMemStore) GetRevertedPresentCaps(_ context.Context, _ int64) ([]storage.CRSRow, error) {
+	return nil, nil
+}
+func (m *serverMemStore) GetUnreviewed(_ context.Context, _ int64) (*storage.UnreviewedAggregate, error) {
+	return &storage.UnreviewedAggregate{}, nil
+}
+func (m *serverMemStore) UpdateScanMerged(_ context.Context, _ int64, _ int) error { return nil }
+func (m *serverMemStore) GetKnownCapIDs(_ context.Context, _ int64) (map[string]struct{}, error) {
+	return map[string]struct{}{}, nil
+}
+func (m *serverMemStore) CRSSeedingNeeded(_ context.Context, _ int64) (bool, bool, error) {
+	return false, false, nil
+}
+func (m *serverMemStore) SeedCRSInit(_ context.Context, _ int64, _ []storage.CRSSeedEntry, _ time.Time) error {
+	return nil
+}
+func (m *serverMemStore) UpsertCapabilityMetadata(_ context.Context, _ int64, _ []contracts.Capability, _ string, _ string) error {
+	return nil
+}
+func (m *serverMemStore) GetCapabilityMetadata(_ context.Context, _ int64, _ []string) (map[string]storage.CapabilityMeta, error) {
+	return map[string]storage.CapabilityMeta{}, nil
+}
+func (m *serverMemStore) GetMergedDecisionsByRepo(_ context.Context, _ int64) (map[string]storage.VerificationDecision, error) {
+	return map[string]storage.VerificationDecision{}, nil
+}
+func (m *serverMemStore) SaveCoverageGaps(_ context.Context, _ string, _ []contracts.CoverageGap) error {
+	return nil
+}
+func (m *serverMemStore) GetCoverageGapsByLatestMergedScan(_ context.Context, _ int64) ([]contracts.CoverageGap, error) {
+	return []contracts.CoverageGap{}, nil
+}
+func (m *serverMemStore) GetBaselineCoverageGaps(_ context.Context, _ int64) ([]contracts.CoverageGap, error) {
+	return []contracts.CoverageGap{}, nil
+}
+func (m *serverMemStore) SaveScanCapabilityIDs(_ context.Context, _ string, _ []contracts.Capability) error {
+	return nil
+}
+func (m *serverMemStore) GetUnreviewedMergedCapIDs(_ context.Context, _ int64) ([]string, error) {
+	return nil, nil
+}
+func (m *serverMemStore) GetRepoFirstScan(_ context.Context, _ int64) (*time.Time, error) {
+	return nil, nil
+}
+func (m *serverMemStore) SaveBaselineScan(_ context.Context, _ storage.ScanResult) error {
+	return nil
+}
+
+// T-9 reconciliation stubs
+func (m *serverMemStore) SaveReconciliationRun(_ context.Context, _ storage.ReconciliationRun) error {
+	return nil
+}
+func (m *serverMemStore) SaveReconciliationFindings(_ context.Context, _ []storage.ReconciliationFinding) error {
+	return nil
+}
+func (m *serverMemStore) GetLatestReconciliationRun(_ context.Context, _ int64) (*storage.ReconciliationRun, error) {
+	return nil, nil
+}
+func (m *serverMemStore) GetReconciliationFindings(_ context.Context, _ string) ([]storage.ReconciliationFinding, error) {
+	return nil, nil
+}
+func (m *serverMemStore) UpsertUnanalyzedEndpointState(_ context.Context, _ storage.UnanalyzedEndpointState) error {
+	return nil
+}
+func (m *serverMemStore) GetUnanalyzedEndpointState(_ context.Context, _ int64, _ string, _ int) (*storage.UnanalyzedEndpointState, error) {
+	return nil, nil
+}
+func (m *serverMemStore) UpdateUnanalyzedEndpointDisposedAnchor(_ context.Context, _ string, _ string, _ int) error {
+	return nil
+}
+func (m *serverMemStore) AppendUnanalyzedDisposition(_ context.Context, _ storage.UnanalyzedDisposition) error {
+	return nil
+}
+func (m *serverMemStore) GetLatestUnanalyzedDisposition(_ context.Context, _ string) (*storage.UnanalyzedDisposition, error) {
+	return nil, nil
+}
+func (m *serverMemStore) GetUnanalyzedDispositions(_ context.Context, _ string) ([]storage.UnanalyzedDisposition, error) {
+	return nil, nil
+}
+func (m *serverMemStore) GetCapabilityLocations(_ context.Context, _ int64) ([]storage.CapabilityLocation, error) {
+	return nil, nil
+}
+func (m *serverMemStore) SaveIngestRun(_ context.Context, _ storage.IngestRun) error { return nil }
+func (m *serverMemStore) SaveExternalFindings(_ context.Context, _ []storage.ExternalFinding) error {
+	return nil
+}
+func (m *serverMemStore) GetExternalFindings(_ context.Context, _ string) ([]storage.ExternalFinding, error) {
+	return nil, nil
+}
+func (m *serverMemStore) AppendExternalFindingDisposition(_ context.Context, _ storage.ExternalFindingDisposition) error {
+	return nil
+}
+func (m *serverMemStore) GetLatestExternalFindingDisposition(_ context.Context, _ string) (*storage.ExternalFindingDisposition, error) {
+	return nil, nil
+}
+
+// T-14b stubs
+func (m *serverMemStore) ResetBaseline(_ context.Context, _ int64) error          { return nil }
+func (m *serverMemStore) ClaimBaseline(_ context.Context, _ string) (bool, error) { return true, nil }
+func (m *serverMemStore) BumpBaselineProgress(_ context.Context, _ string) (bool, error) {
+	return true, nil
+}
+func (m *serverMemStore) SweepStaleBaselines(_ context.Context, _ time.Duration) ([]int64, error) {
+	return nil, nil
+}
+func (m *serverMemStore) GetBaselineStatus(_ context.Context, _ int64) (string, error) {
+	return "complete", nil
+}
+func (m *serverMemStore) GetBaselineStatusByInstallation(_ context.Context, _ int64) (map[int64]string, error) {
+	return map[int64]string{}, nil
+}
+func (m *serverMemStore) GetUnreviewedMergedCountByInstallation(_ context.Context, _ int64) (map[int64]int, error) {
+	return map[int64]int{}, nil
+}
+func (m *serverMemStore) GetUnanalyzedReachCountByInstallation(_ context.Context, _ int64) (map[int64]int, error) {
+	return map[int64]int{}, nil
+}
+func (m *serverMemStore) FinalizeBaseline(_ context.Context, _ string, _ []string, _ []contracts.CoverageGap) error {
+	return nil
+}
+func (m *serverMemStore) MarkEvidenceLapsed(_ context.Context, _ int64, _ string, _ time.Time) error {
+	return nil
+}
+
 func (m *serverMemStore) Close() error { return nil }
 
 // --- helpers ---

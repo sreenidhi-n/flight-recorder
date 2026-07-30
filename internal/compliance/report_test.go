@@ -227,6 +227,59 @@ func TestSinceFilter(t *testing.T) {
 	}
 }
 
+// TestComplianceReport_ExcludesBaselineScan verifies that the compliance report
+// generator filters out scan_kind='baseline' rows and only counts PR scans (UU-3).
+// A baseline scan injected alongside a PR scan must not inflate TotalScans or
+// generate evidence entries for the compliance framework.
+func TestComplianceReport_ExcludesBaselineScan(t *testing.T) {
+	store := newTestStore()
+
+	// Replace the seeded scans with: one PR scan + one baseline scan.
+	store.scans[1] = []storage.ScanResult{
+		{
+			ID: "scan-pr-1", RepoID: 1, PRNumber: 1,
+			CommitSHA: "sha-pr", ScannedAt: time.Now().UTC(),
+			Status:   storage.StatusPending,
+			ScanKind: "pr",
+			Capabilities: []contracts.Capability{
+				{ID: "cap-net-1", Name: "CapNet", Category: contracts.CatNetworkAccess,
+					Source: contracts.LayerAST, Confidence: 0.9},
+			},
+			NovelCount: 1,
+		},
+		{
+			ID: "scan-baseline-1", RepoID: 1, PRNumber: 0,
+			CommitSHA: "sha-base", ScannedAt: time.Now().UTC(),
+			Status:   storage.StatusPending,
+			ScanKind: "baseline",
+			Capabilities: []contracts.Capability{
+				{ID: "cap-priv-1", Name: "CapPriv", Category: contracts.CatPrivilege,
+					Source: contracts.LayerAST, Confidence: 0.8},
+			},
+			NovelCount: 5, // must not be counted
+		},
+	}
+	store.decisions["scan-pr-1"] = []storage.VerificationDecision{
+		{ID: "d1", ScanID: "scan-pr-1", CapabilityID: "cap-net-1",
+			Decision: contracts.DecisionConfirm, DecidedBy: "alice",
+			DecidedAt: time.Now().UTC()},
+	}
+
+	gen := compliance.NewGenerator(store, "test")
+	report, err := gen.Generate(context.Background(), "owner/repo", "soc2", nil)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	if report.Data.Summary.TotalScans != 1 {
+		t.Errorf("TotalScans: want 1 (PR only), got %d (baseline must be excluded)", report.Data.Summary.TotalScans)
+	}
+	// The baseline's NovelCount (5) must not appear in TotalCapabilities.
+	if report.Data.Summary.TotalCapabilities < 1 || report.Data.Summary.TotalCapabilities > 1 {
+		t.Errorf("TotalCapabilities: want 1 (PR scan cap only), got %d", report.Data.Summary.TotalCapabilities)
+	}
+}
+
 // --- helpers ---
 
 func containsAny(s string, subs ...string) bool {
@@ -445,6 +498,15 @@ func (s *testStore) GetManifestVersion(_ context.Context, _ int64) (int, string,
 func (s *testStore) GetDecisionHistory(_ context.Context, _ int64, _, _, _ string, _ int, _ time.Time, _ string) ([]storage.CapabilityDecisionRow, bool, error) {
 	return nil, false, nil
 }
+func (s *testStore) GetReviewCoverageForInstallation(_ context.Context, _ int64) (int, int, error) {
+	return 0, 0, nil
+}
+func (s *testStore) GetRubberStampRiskForInstallation(_ context.Context, _ int64) (float64, error) {
+	return 0, nil
+}
+func (s *testStore) GetDecisionHistoryForInstallation(_ context.Context, _ int64, _, _, _ string, _ int, _ time.Time, _ string) ([]storage.CapabilityDecisionRow, bool, error) {
+	return nil, false, nil
+}
 func (s *testStore) SetFirstScanAt(_ context.Context, _ int64, _ time.Time) error { return nil }
 func (s *testStore) SetColdStartNudgeSentAt(_ context.Context, _ int64, _ time.Time) error {
 	return nil
@@ -452,4 +514,142 @@ func (s *testStore) SetColdStartNudgeSentAt(_ context.Context, _ int64, _ time.T
 func (s *testStore) GetOnboardingState(_ context.Context, _ int64) (storage.OnboardingState, error) {
 	return storage.OnboardingState{}, nil
 }
+func (s *testStore) CountPendingScans(_ context.Context, _ int64) int { return 0 }
+func (s *testStore) GetBaseCapCache(_ context.Context, _ int64, _, _, _ string) ([]string, bool) {
+	return nil, false
+}
+func (s *testStore) PutBaseCapCache(_ context.Context, _ int64, _, _, _ string, _ []string) error {
+	return nil
+}
+func (s *testStore) PruneBaseCapCache(_ context.Context, _ time.Duration) error { return nil }
+func (s *testStore) GetCapabilityByID(_ context.Context, _ string, _ string) (*contracts.Capability, error) {
+	return nil, nil
+}
+func (s *testStore) PopulateCRS(_ context.Context, _ int64, _ string, _ []contracts.Capability, _ string) error {
+	return nil
+}
+func (s *testStore) GetCRSByCaps(_ context.Context, _ int64, _ []string) (map[string]storage.CRSRow, error) {
+	return nil, nil
+}
+func (s *testStore) GetRevertedPresentCaps(_ context.Context, _ int64) ([]storage.CRSRow, error) {
+	return nil, nil
+}
+func (s *testStore) GetUnreviewed(_ context.Context, _ int64) (*storage.UnreviewedAggregate, error) {
+	return &storage.UnreviewedAggregate{}, nil
+}
+func (s *testStore) UpdateScanMerged(_ context.Context, _ int64, _ int) error { return nil }
+func (s *testStore) GetKnownCapIDs(_ context.Context, _ int64) (map[string]struct{}, error) {
+	return map[string]struct{}{}, nil
+}
+func (s *testStore) CRSSeedingNeeded(_ context.Context, _ int64) (bool, bool, error) {
+	return false, false, nil
+}
+func (s *testStore) SeedCRSInit(_ context.Context, _ int64, _ []storage.CRSSeedEntry, _ time.Time) error {
+	return nil
+}
+func (s *testStore) UpsertCapabilityMetadata(_ context.Context, _ int64, _ []contracts.Capability, _ string, _ string) error {
+	return nil
+}
+func (s *testStore) GetCapabilityMetadata(_ context.Context, _ int64, _ []string) (map[string]storage.CapabilityMeta, error) {
+	return map[string]storage.CapabilityMeta{}, nil
+}
+func (s *testStore) GetMergedDecisionsByRepo(_ context.Context, _ int64) (map[string]storage.VerificationDecision, error) {
+	return map[string]storage.VerificationDecision{}, nil
+}
+func (s *testStore) SaveCoverageGaps(_ context.Context, _ string, _ []contracts.CoverageGap) error {
+	return nil
+}
+func (s *testStore) GetCoverageGapsByLatestMergedScan(_ context.Context, _ int64) ([]contracts.CoverageGap, error) {
+	return []contracts.CoverageGap{}, nil
+}
+func (s *testStore) GetBaselineCoverageGaps(_ context.Context, _ int64) ([]contracts.CoverageGap, error) {
+	return []contracts.CoverageGap{}, nil
+}
+func (s *testStore) SaveScanCapabilityIDs(_ context.Context, _ string, _ []contracts.Capability) error {
+	return nil
+}
+func (s *testStore) GetUnreviewedMergedCapIDs(_ context.Context, _ int64) ([]string, error) {
+	return nil, nil
+}
+func (s *testStore) GetRepoFirstScan(_ context.Context, _ int64) (*time.Time, error) {
+	return nil, nil
+}
+func (s *testStore) SaveBaselineScan(_ context.Context, _ storage.ScanResult) error { return nil }
+
+// T-9 reconciliation stubs
+func (s *testStore) SaveReconciliationRun(_ context.Context, _ storage.ReconciliationRun) error {
+	return nil
+}
+func (s *testStore) SaveReconciliationFindings(_ context.Context, _ []storage.ReconciliationFinding) error {
+	return nil
+}
+func (s *testStore) GetLatestReconciliationRun(_ context.Context, _ int64) (*storage.ReconciliationRun, error) {
+	return nil, nil
+}
+func (s *testStore) GetReconciliationFindings(_ context.Context, _ string) ([]storage.ReconciliationFinding, error) {
+	return nil, nil
+}
+func (s *testStore) UpsertUnanalyzedEndpointState(_ context.Context, _ storage.UnanalyzedEndpointState) error {
+	return nil
+}
+func (s *testStore) GetUnanalyzedEndpointState(_ context.Context, _ int64, _ string, _ int) (*storage.UnanalyzedEndpointState, error) {
+	return nil, nil
+}
+func (s *testStore) UpdateUnanalyzedEndpointDisposedAnchor(_ context.Context, _ string, _ string, _ int) error {
+	return nil
+}
+func (s *testStore) AppendUnanalyzedDisposition(_ context.Context, _ storage.UnanalyzedDisposition) error {
+	return nil
+}
+func (s *testStore) GetLatestUnanalyzedDisposition(_ context.Context, _ string) (*storage.UnanalyzedDisposition, error) {
+	return nil, nil
+}
+func (s *testStore) GetUnanalyzedDispositions(_ context.Context, _ string) ([]storage.UnanalyzedDisposition, error) {
+	return nil, nil
+}
+func (s *testStore) GetCapabilityLocations(_ context.Context, _ int64) ([]storage.CapabilityLocation, error) {
+	return nil, nil
+}
+func (s *testStore) SaveIngestRun(_ context.Context, _ storage.IngestRun) error { return nil }
+func (s *testStore) SaveExternalFindings(_ context.Context, _ []storage.ExternalFinding) error {
+	return nil
+}
+func (s *testStore) GetExternalFindings(_ context.Context, _ string) ([]storage.ExternalFinding, error) {
+	return nil, nil
+}
+func (s *testStore) AppendExternalFindingDisposition(_ context.Context, _ storage.ExternalFindingDisposition) error {
+	return nil
+}
+func (s *testStore) GetLatestExternalFindingDisposition(_ context.Context, _ string) (*storage.ExternalFindingDisposition, error) {
+	return nil, nil
+}
+
+// T-14b stubs
+func (s *testStore) ResetBaseline(_ context.Context, _ int64) error          { return nil }
+func (s *testStore) ClaimBaseline(_ context.Context, _ string) (bool, error) { return true, nil }
+func (s *testStore) BumpBaselineProgress(_ context.Context, _ string) (bool, error) {
+	return true, nil
+}
+func (s *testStore) SweepStaleBaselines(_ context.Context, _ time.Duration) ([]int64, error) {
+	return nil, nil
+}
+func (s *testStore) GetBaselineStatus(_ context.Context, _ int64) (string, error) {
+	return "complete", nil
+}
+func (s *testStore) GetBaselineStatusByInstallation(_ context.Context, _ int64) (map[int64]string, error) {
+	return map[int64]string{}, nil
+}
+func (s *testStore) GetUnreviewedMergedCountByInstallation(_ context.Context, _ int64) (map[int64]int, error) {
+	return map[int64]int{}, nil
+}
+func (s *testStore) GetUnanalyzedReachCountByInstallation(_ context.Context, _ int64) (map[int64]int, error) {
+	return map[int64]int{}, nil
+}
+func (s *testStore) FinalizeBaseline(_ context.Context, _ string, _ []string, _ []contracts.CoverageGap) error {
+	return nil
+}
+func (s *testStore) MarkEvidenceLapsed(_ context.Context, _ int64, _ string, _ time.Time) error {
+	return nil
+}
+
 func (s *testStore) Close() error { return nil }

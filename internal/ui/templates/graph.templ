@@ -6,12 +6,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tass-security/tass/internal/contract"
 	"github.com/tass-security/tass/internal/mitigation"
 	"github.com/tass-security/tass/internal/storage"
+	"github.com/tass-security/tass/pkg/contracts"
 )
 
 // GraphPageData bundles everything needed for the /graph page.
 type GraphPageData struct {
+	Nav      NavData
 	Login    string
 	Avatar   string
 	AllRepos []string // all repo names in the install, for the filter panel
@@ -39,6 +42,12 @@ type GraphPageData struct {
 	// View toggle (Task 5) — "table" (default) or "blast"
 	ViewMode     string
 	BlastRadius  BlastRadiusGraph
+
+	// Governance findings — repos with high-severity or contradiction states.
+	// Indexed by repo full_name. Only populated when counts > 0.
+	UnreviewedMergedByRepo map[string]int // SEVERITY: caps shipped without review
+	ReverterPresentByRepo  map[string]int // CONTRADICTION: reverted caps still present
+	UnanalyzedReachByRepo  map[string]int // SEVERITY: egress with no declared capability
 }
 
 // --- Query-string helpers ---
@@ -71,7 +80,7 @@ func filterQS(d GraphPageData) string {
 	if d.SortDir != "" {
 		parts = append(parts, "sort_dir="+d.SortDir)
 	}
-	if d.ViewMode != "" && d.ViewMode != "table" {
+	if d.ViewMode != "" && d.ViewMode != "blast" {
 		parts = append(parts, "view="+d.ViewMode)
 	}
 	return strings.Join(parts, "&")
@@ -167,9 +176,7 @@ func viewURL(d GraphPageData, view string) string {
 	if d.SortDir != "" {
 		parts = append(parts, "sort_dir="+d.SortDir)
 	}
-	if view != "table" {
-		parts = append(parts, "view="+view)
-	}
+	parts = append(parts, "view="+view)
 	if len(parts) == 0 {
 		return "/graph"
 	}
@@ -212,19 +219,17 @@ func graphRepoSelected(filterRepos []string, repo string) bool {
 func graphCapBadgeClass(cat string) string {
 	switch cat {
 	case "external_dependency":
-		return "dep"
+		return "cap-badge--dependency"
 	case "external_api", "network_access":
-		return "net"
+		return "cap-badge--network"
 	case "database_operation":
-		return "db"
+		return "cap-badge--database"
 	case "filesystem_operation":
-		return "fs"
-	case "privilege_pattern":
-		return "priv"
-	case "llm_execution":
-		return "llm"
+		return "cap-badge--filesystem"
+	case "privilege_pattern", "llm_execution":
+		return "cap-badge--privilege"
 	default:
-		return "net"
+		return "cap-badge--network"
 	}
 }
 
@@ -284,46 +289,61 @@ func sortThStyle(d GraphPageData, col string) string {
 	return "cursor:pointer;color:var(--fg2);white-space:nowrap"
 }
 
+// graphMitData computes the IaC mitigation snippet for a confirmed capability row.
+// Called inline in GraphRowsBatch so the policy drawer is server-rendered per row.
+func graphMitData(cap storage.ConfirmedCapability) mitigation.MitigationData {
+	v := contract.Violation{
+		Rule: contract.RuleNotInAllowed,
+		Capability: contracts.Capability{
+			ID:          cap.CapabilityID,
+			Name:        cap.Name,
+			Category:    contracts.CapCategory(cap.Category),
+			Location:    contracts.CodeLocation{File: cap.LocationFile},
+			RawEvidence: cap.Evidence,
+		},
+	}
+	return mitigation.GenerateMitigationData(v)
+}
+
+// viewTabStyle returns inline styles for the Graph/Table toggle tab.
+func viewTabStyle(active bool) string {
+	if active {
+		return "background:var(--card-bg);color:var(--text-primary);font-weight:500"
+	}
+	return "background:transparent;color:var(--text-muted)"
+}
+
+// viewToggle renders the Graph/Table segmented control.
+// It lives inside #graph-section so every HTMX swap refreshes the highlight.
+templ viewToggle(d GraphPageData) {
+	<div style="display:flex;justify-content:flex-end;margin-bottom:16px">
+		<div style="display:flex;background:var(--page-bg);border:0.5px solid var(--card-border);border-radius:6px;overflow:hidden;font-size:12px">
+			<a
+				href={ templ.SafeURL(viewURL(d, "blast")) }
+				style={ "padding:5px 14px;font-size:12px;font-family:var(--font-body);text-decoration:none;display:inline-block;" + viewTabStyle(d.ViewMode == "blast") }
+			>Graph</a>
+			<a
+				href={ templ.SafeURL(viewURL(d, "table")) }
+				style={ "padding:5px 14px;font-size:12px;font-family:var(--font-body);text-decoration:none;display:inline-block;" + viewTabStyle(d.ViewMode == "table") }
+			>Table</a>
+		</div>
+	</div>
+}
+
 // --- Full page ---
 
 // Graph renders the full /graph page.
 templ Graph(d GraphPageData) {
-	@Page("Capability Graph", d.Login, d.Avatar) {
+	@Page("Capability Graph", d.Nav) {
 		<div class="page-header" style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px">
 			<div>
 				<h2>Capability Graph</h2>
 				<p><a href="/dashboard">← Dashboard</a> · All confirmed capabilities across every repository</p>
 			</div>
-			<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-				// View toggle
-				<div style="display:flex;border:0.5px solid var(--border);border-radius:8px;overflow:hidden">
-					<button
-						hx-get={ viewURL(d, "table") }
-						hx-target="#graph-section"
-						hx-swap="outerHTML"
-						hx-push-url="true"
-						style={ "padding:6px 14px;font-size:12px;border:none;border-right:0.5px solid var(--border);cursor:pointer;" + func() string {
-							if d.ViewMode != "blast" { return "background:var(--primary);color:#fff;font-weight:600" }
-							return "background:var(--bg2);color:var(--fg2)"
-						}() }
-					>Table</button>
-					<button
-						hx-get={ viewURL(d, "blast") }
-						hx-target="#graph-section"
-						hx-swap="outerHTML"
-						hx-push-url="true"
-						style={ "padding:6px 14px;font-size:12px;border:none;cursor:pointer;" + func() string {
-							if d.ViewMode == "blast" { return "background:var(--primary);color:#fff;font-weight:600" }
-							return "background:var(--bg2);color:var(--fg2)"
-						}() }
-					>Blast Radius</button>
-				</div>
-				<a
-					href={ templ.SafeURL("/graph?" + csvQueryString(d)) }
-					class="btn"
-					style="padding:7px 16px;white-space:nowrap"
-				>Download CSV ↓</a>
-			</div>
+			<a
+				href={ templ.SafeURL("/graph?" + csvQueryString(d)) }
+				class="csv-download-link"
+			>Download CSV ↓</a>
 		</div>
 
 		// Filter panel
@@ -341,14 +361,14 @@ templ Graph(d GraphPageData) {
 			if d.SortDir != "" {
 				<input type="hidden" name="sort_dir" value={ d.SortDir }/>
 			}
-			if d.ViewMode != "" && d.ViewMode != "table" {
+			if d.ViewMode != "" {
 				<input type="hidden" name="view" value={ d.ViewMode }/>
 			}
 
 			<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:18px;align-items:start">
 				// Category checkboxes
 				<div>
-					<div style="font-size:12px;font-weight:600;color:var(--fg2);margin-bottom:8px;text-transform:uppercase;letter-spacing:.04em">Category</div>
+					<div style="font-size:10px;font-weight:600;color:#64748B;margin-bottom:10px;text-transform:uppercase;letter-spacing:0.08em">Category</div>
 					for _, cat := range []string{"external_dependency","network_access","database_operation","filesystem_operation","privilege_pattern","external_api","llm_execution"} {
 						<label style="display:flex;align-items:center;gap:6px;margin-bottom:4px;cursor:pointer;font-size:13px">
 							<input
@@ -359,7 +379,7 @@ templ Graph(d GraphPageData) {
 									checked
 								}
 							/>
-							<span class={ "cap-badge " + graphCapBadgeClass(cat) }>{ graphCapLabel(cat) }</span>
+							<span class={ graphCapBadgeClass(cat) }>{ graphCapLabel(cat) }</span>
 						</label>
 					}
 				</div>
@@ -367,7 +387,7 @@ templ Graph(d GraphPageData) {
 				// Repo multi-select
 				if len(d.AllRepos) > 0 {
 					<div>
-						<div style="font-size:12px;font-weight:600;color:var(--fg2);margin-bottom:8px;text-transform:uppercase;letter-spacing:.04em">Repository</div>
+						<div style="font-size:10px;font-weight:600;color:#64748B;margin-bottom:10px;text-transform:uppercase;letter-spacing:0.08em">Repository</div>
 						<div style="max-height:140px;overflow-y:auto;display:flex;flex-direction:column;gap:4px">
 							for _, repo := range d.AllRepos {
 								<label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
@@ -388,7 +408,7 @@ templ Graph(d GraphPageData) {
 
 				// Date range
 				<div>
-					<div style="font-size:12px;font-weight:600;color:var(--fg2);margin-bottom:8px;text-transform:uppercase;letter-spacing:.04em">Confirmed date</div>
+					<div style="font-size:10px;font-weight:600;color:#64748B;margin-bottom:10px;text-transform:uppercase;letter-spacing:0.08em">Confirmed date</div>
 					<label style="display:block;font-size:12px;color:var(--fg2);margin-bottom:4px">From</label>
 					<input
 						type="date"
@@ -407,7 +427,7 @@ templ Graph(d GraphPageData) {
 
 				// Confirmed by + search
 				<div>
-					<div style="font-size:12px;font-weight:600;color:var(--fg2);margin-bottom:8px;text-transform:uppercase;letter-spacing:.04em">Confirmed by</div>
+					<div style="font-size:10px;font-weight:600;color:#64748B;margin-bottom:10px;text-transform:uppercase;letter-spacing:0.08em">Confirmed by</div>
 					<input
 						type="text"
 						name="by"
@@ -415,7 +435,7 @@ templ Graph(d GraphPageData) {
 						placeholder="GitHub login"
 						style="width:100%;padding:6px 10px;border:0.5px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);font-size:13px;font-family:var(--sans);margin-bottom:16px;box-sizing:border-box"
 					/>
-					<div style="font-size:12px;font-weight:600;color:var(--fg2);margin-bottom:8px;text-transform:uppercase;letter-spacing:.04em">Search</div>
+					<div style="font-size:10px;font-weight:600;color:#64748B;margin-bottom:10px;text-transform:uppercase;letter-spacing:0.08em">Search</div>
 					<input
 						type="text"
 						name="q"
@@ -426,19 +446,66 @@ templ Graph(d GraphPageData) {
 				</div>
 			</div>
 
-			<div style="display:flex;gap:10px;margin-top:16px">
-				<button type="submit" class="btn btn-primary" style="padding:7px 20px">Apply filters</button>
-				<a href="/graph" class="btn" style="padding:7px 16px">Clear</a>
+			<div style="display:flex;gap:10px;margin-top:16px;align-items:center">
+				<button type="submit" class="btn-apply-filters">Apply filters</button>
+				<a href="/graph" class="btn-clear-filters">Clear</a>
 			</div>
 		</form>
 
-		<div id="graph-section">
-			if d.ViewMode == "blast" {
-				@BlastRadiusView(d)
-			} else {
-				@GraphTable(d)
-			}
-		</div>
+		// Governance findings section — shown before capability list when findings exist.
+		// Two visual kinds: SEVERITY (amber) and CONTRADICTION (crimson), each with
+		// icon + text label so the distinction survives grayscale / printed screenshots.
+		if len(d.UnreviewedMergedByRepo) > 0 || len(d.ReverterPresentByRepo) > 0 || len(d.UnanalyzedReachByRepo) > 0 {
+			<div style="margin-bottom:24px">
+				<div class="section-label">Governance Findings</div>
+				<div class="table-wrap">
+					<table>
+						<thead>
+							<tr>
+								<th>Repository</th>
+								<th>Finding</th>
+								<th>Count</th>
+								<th></th>
+							</tr>
+						</thead>
+						<tbody>
+							// CONTRADICTION first — highest-priority kind
+							for repo, cnt := range d.ReverterPresentByRepo {
+								<tr>
+									<td style="font-weight:500">{ repo }</td>
+									<td><span class="cbom-pill cbom-pill--contradiction">⊘ VIOLATED — human said revert, still running</span></td>
+									<td style="font-weight:600;color:var(--crimson)">{ fmt.Sprintf("%d", cnt) }</td>
+									<td><a href={ templ.SafeURL("/audit/" + repo) } style="font-size:12px">Audit →</a></td>
+								</tr>
+							}
+							// HIGH SEVERITY rows
+							for repo, cnt := range d.UnanalyzedReachByRepo {
+								<tr>
+									<td style="font-weight:500">{ repo }</td>
+									<td><span class="cbom-pill cbom-pill--severity">⚠ HIGH SEVERITY — egress with no declared capability</span></td>
+									<td style="font-weight:600;color:var(--amber)">{ fmt.Sprintf("%d", cnt) }</td>
+									<td><a href={ templ.SafeURL("/audit/" + repo) } style="font-size:12px">Audit →</a></td>
+								</tr>
+							}
+							for repo, cnt := range d.UnreviewedMergedByRepo {
+								<tr>
+									<td style="font-weight:500">{ repo }</td>
+									<td><span class="cbom-pill cbom-pill--severity">⚠ HIGH SEVERITY — shipped without review</span></td>
+									<td style="font-weight:600;color:var(--amber)">{ fmt.Sprintf("%d", cnt) }</td>
+									<td><a href={ templ.SafeURL("/audit/" + repo) } style="font-size:12px">Audit →</a></td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				</div>
+			</div>
+		}
+
+		if d.ViewMode == "blast" {
+			@BlastRadiusView(d)
+		} else {
+			@GraphTable(d)
+		}
 	}
 }
 
@@ -447,22 +514,20 @@ templ Graph(d GraphPageData) {
 // GraphTable is the swappable section returned by HTMX filter/sort requests.
 templ GraphTable(d GraphPageData) {
 	<div id="graph-section">
+		@viewToggle(d)
 		if len(d.Capabilities) == 0 {
 			<p style="color:var(--fg2);padding:24px 0">No confirmed capabilities match the current filters.</p>
 		} else {
-			<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
-				<div class="section-title" style="margin-bottom:0">
-					{ fmt.Sprintf("%d confirmed %s", len(d.Capabilities), pluralCap(len(d.Capabilities))) }
-					if d.HasMore {
-						<span style="color:var(--fg2);font-weight:400;font-size:12px"> (scroll for more)</span>
-					}
-				</div>
+			<div class="graph-result-count">
+				{ fmt.Sprintf("%d confirmed %s", len(d.Capabilities), pluralCap(len(d.Capabilities))) }
+				if d.HasMore {
+					<span style="color:var(--text-secondary);font-weight:400;font-size:12px"> (scroll for more)</span>
+				}
 			</div>
 			<div class="table-wrap">
-				<table>
+				<table class="graph-table">
 					<thead>
 						<tr>
-							// Sortable headers (Task 2)
 							<th>
 								<span
 									hx-get={ sortURL(d, "repo") }
@@ -501,7 +566,7 @@ templ GraphTable(d GraphPageData) {
 									style={ sortThStyle(d, "confirmed_at") }
 								>Confirmed at { sortIcon(d, "confirmed_at") }</span>
 							</th>
-							<th style="width:130px">Actions</th>
+							<th>Actions</th>
 						</tr>
 					</thead>
 					<tbody id="cap-tbody">
@@ -516,45 +581,56 @@ templ GraphTable(d GraphPageData) {
 // GraphRowsBatch renders the <tr> rows for a page of capabilities, plus an
 // infinite-scroll sentinel row when there are more results (Task 1).
 // Returned alone (without a wrapping element) for HTMX append swaps.
+// graphPolicyDrawer renders the policy <details> toggle for a graph table row.
+templ graphPolicyDrawer(mit mitigation.MitigationData) {
+	if !mit.IsGeneric {
+		<details class="policy-toggle">
+			<summary class="policy-toggle-btn">View Policy ↗</summary>
+			<div class="policy-drawer">
+				<div class="policy-drawer-header">
+					<span class="policy-drawer-title">{ mit.Heading }</span>
+					<button class="policy-copy-btn"
+						onclick="navigator.clipboard.writeText(this.dataset.content)"
+						data-content={ mit.Snippet }>Copy</button>
+				</div>
+				<pre class="policy-yaml">{ mit.Snippet }</pre>
+				<div class="policy-warning">⚠ Generated starting point — review before applying</div>
+			</div>
+		</details>
+	} else {
+		<span class="graph-no-policy">—</span>
+	}
+}
+
 templ GraphRowsBatch(d GraphPageData) {
 	for _, cap := range d.Capabilities {
 		<tr>
 			<td>
 				<a href={ templ.SafeURL("/dashboard/repo?repo_id=" + fmt.Sprintf("%d", cap.RepoID)) }
-					style="font-family:var(--mono);font-size:12px">{ cap.RepoFullName }</a>
+					class="graph-repo-link">{ cap.RepoFullName }</a>
 			</td>
-			<td style="font-weight:500">{ cap.Name }</td>
+			<td style="font-weight:500;font-size:12px">{ cap.Name }</td>
 			<td>
-				<span class={ "cap-badge " + graphCapBadgeClass(cap.Category) }>
+				<span class={ graphCapBadgeClass(cap.Category) }>
 					{ graphCapLabel(cap.Category) }
 				</span>
 			</td>
-			<td style="font-family:var(--mono);font-size:12px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title={ cap.Evidence }>
+			<td style="font-family:var(--font-mono);font-size:12px" title={ cap.Evidence }>
 				if cap.LocationFile != "" {
 					{ cap.LocationFile }
 				} else if cap.Evidence != "" {
 					{ truncateEvidence(cap.Evidence) }
 				} else {
-					<span style="color:var(--fg2)">—</span>
+					<span style="color:var(--text-muted)">—</span>
 				}
 			</td>
-			<td style="font-family:var(--mono);font-size:12px">{ "@" + cap.ConfirmedBy }</td>
-			<td style="white-space:nowrap;color:var(--fg2)">{ graphFormatTime(cap.ConfirmedAt) }</td>
-			// Mitigation button (Task 3) — div ID is derived from the capability ID, not
-			// the loop index, so it stays stable across paginated infinite-scroll appends.
-			<td>
-				<div id={ MitRowID(cap.CapabilityID) }>
-					<button
-						hx-get={ mitURL(cap, "show") }
-						hx-target={ "#" + MitRowID(cap.CapabilityID) }
-						hx-swap="innerHTML"
-						style="font-size:11px;padding:4px 10px;background:var(--bg2);border:0.5px solid var(--border);border-radius:6px;cursor:pointer;color:var(--fg);white-space:nowrap"
-					>⚡ Mitigate</button>
-				</div>
+			<td style="font-family:var(--font-mono);font-size:12px;color:var(--text-secondary)">{ "@" + cap.ConfirmedBy }</td>
+			<td style="white-space:nowrap;color:var(--text-secondary);font-size:12px">{ graphFormatTime(cap.ConfirmedAt) }</td>
+			<td class="graph-actions-cell">
+				@graphPolicyDrawer(graphMitData(cap))
 			</td>
 		</tr>
 	}
-	// Infinite-scroll sentinel (Task 1) — replaces itself with the next batch
 	if d.HasMore {
 		<tr
 			hx-get={ nextPageURL(d) }
@@ -562,7 +638,7 @@ templ GraphRowsBatch(d GraphPageData) {
 			hx-target="this"
 			hx-swap="outerHTML"
 		>
-			<td colspan="7" style="text-align:center;padding:12px;color:var(--fg2);font-size:12px">
+			<td colspan="7" style="text-align:center;padding:12px;color:var(--text-secondary);font-size:12px">
 				Loading more…
 			</td>
 		</tr>
@@ -584,7 +660,7 @@ templ GraphMitigationCard(m mitigation.MitigationData, cap storage.ConfirmedCapa
 			<div style="background:var(--bg2);border:0.5px solid var(--border);border-radius:8px;overflow:hidden">
 				<div style="padding:8px 12px;border-bottom:0.5px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px">
 					<strong style="font-size:12px">{ m.Heading }</strong>
-					<span class={ "cap-badge " + graphCapBadgeClass(m.Ctx.Category) } style="font-size:10px">{ m.Language }</span>
+					<span class={ graphCapBadgeClass(m.Ctx.Category) } style="font-size:10px">{ m.Language }</span>
 				</div>
 				<pre style="margin:0;padding:12px;font-size:11px;font-family:var(--mono);overflow-x:auto;line-height:1.6;background:var(--bg);border-bottom:0.5px solid var(--border)"><code>{ m.Snippet }</code></pre>
 				<div style="padding:6px 12px;font-size:11px;color:var(--fg2)">
@@ -616,103 +692,139 @@ templ GraphMitigationButton(cap storage.ConfirmedCapability, rowID string) {
 
 // --- Blast Radius SVG view (Task 5) ---
 
-// BlastRadiusView is the swappable section returned when view=blast.
+// BlastRadiusView renders the hub-and-spoke SVG graph.
+// Category hubs sit on the outer ring; repository nodes on the inner ring;
+// quadratic bezier arcs connect them through the centre.
 templ BlastRadiusView(d GraphPageData) {
 	<div id="graph-section">
-		<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
-			<div>
-				<div class="section-title" style="margin-bottom:4px">Blast Radius</div>
-				<p style="font-size:12px;color:var(--fg2);margin:0">
-					Each line represents a confirmed capability shared between a repository (left) and an endpoint (right).
-					Line colour matches the capability category badge.
-				</p>
-			</div>
-		</div>
+		@viewToggle(d)
 		if d.BlastRadius.Empty {
-			<p style="color:var(--fg2);padding:24px 0">No confirmed capabilities match the current filters — nothing to visualise.</p>
+			<div style="padding:40px;text-align:center;color:var(--text-muted);font-size:14px">
+				No confirmed capabilities match the current filters.
+			</div>
 		} else {
-			<div style="background:var(--bg2);border:0.5px solid var(--border);border-radius:12px;padding:16px;overflow-x:auto">
-				// Inline SVG — all positions are server-computed (no JavaScript)
+			<div style="background:var(--card-bg);border:0.5px solid var(--card-border);border-radius:12px;padding:20px;overflow-x:auto">
 				<svg
 					viewBox={ fmt.Sprintf("0 0 %d %d", d.BlastRadius.SVGWidth, d.BlastRadius.SVGHeight) }
 					width="100%"
 					style={ fmt.Sprintf("max-width:%dpx;display:block;margin:0 auto", d.BlastRadius.SVGWidth) }
 					xmlns="http://www.w3.org/2000/svg"
 				>
-					// Column header labels
-					<text x="80" y="16" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--fg2)" font-weight="600">Repositories</text>
-					<text x="670" y="16" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--fg2)" font-weight="600">Capabilities</text>
+					// Guide rings
+					<circle cx="400" cy="280" r="228" fill="none" stroke="#E2E8F0" stroke-width="0.5" stroke-dasharray="4,6"/>
+					<circle cx="400" cy="280" r="112" fill="none" stroke="#E2E8F0" stroke-width="0.5" stroke-dasharray="4,6"/>
+					// Centre label
+					<text x="400" y="276" text-anchor="middle" font-size="9" font-family="'JetBrains Mono',monospace" fill="#94A3B8" letter-spacing="0.08em">BLAST</text>
+					<text x="400" y="289" text-anchor="middle" font-size="9" font-family="'JetBrains Mono',monospace" fill="#94A3B8" letter-spacing="0.08em">RADIUS</text>
 
-					// Edges (rendered first so nodes appear on top)
+					// Edges first (rendered under nodes) — quadratic bezier arcs
 					for _, e := range d.BlastRadius.Edges {
-						<line
-							x1={ fmt.Sprintf("%d", e.X1) }
-							y1={ fmt.Sprintf("%d", e.Y1) }
-							x2={ fmt.Sprintf("%d", e.X2) }
-							y2={ fmt.Sprintf("%d", e.Y2) }
+						<path
+							d={ fmt.Sprintf("M %d,%d Q %d,%d %d,%d", e.X1, e.Y1, e.CPX, e.CPY, e.X2, e.Y2) }
+							fill="none"
 							stroke={ e.Color }
 							stroke-width={ fmt.Sprintf("%d", e.Width) }
-							stroke-opacity="0.35"
+							stroke-opacity="0.5"
 						/>
 					}
 
-					// Repo nodes (left column)
+					// Repo nodes — inner ring
 					for _, n := range d.BlastRadius.RepoNodes {
 						<circle
 							cx={ fmt.Sprintf("%d", n.X) }
 							cy={ fmt.Sprintf("%d", n.Y) }
-							r="7"
-							fill="var(--fg2)"
+							r={ fmt.Sprintf("%d", n.R) }
+							fill="#FFFFFF"
+							stroke="#475569"
+							stroke-width="1.5"
 						/>
-						<text
-							x={ fmt.Sprintf("%d", n.X+14) }
-							y={ fmt.Sprintf("%d", n.Y+4) }
-							font-size="11"
-							font-family="var(--mono)"
-							fill="var(--fg)"
-						>{ n.Label }</text>
 						if n.Count > 0 {
 							<text
 								x={ fmt.Sprintf("%d", n.X) }
 								y={ fmt.Sprintf("%d", n.Y+4) }
 								text-anchor="middle"
-								font-size="8"
-								font-family="var(--mono)"
-								fill="var(--bg)"
-								font-weight="700"
+								font-size="9"
+								font-weight="600"
+								font-family="'JetBrains Mono',monospace"
+								fill="#0F172A"
 							>{ fmt.Sprintf("%d", n.Count) }</text>
 						}
+						<text
+							x={ fmt.Sprintf("%d", n.LabelX) }
+							y={ fmt.Sprintf("%d", n.LabelY) }
+							text-anchor={ n.TextAnchor }
+							font-size="10"
+							font-family="'JetBrains Mono',monospace"
+							fill="#0F172A"
+						>{ n.Label }</text>
 					}
 
-					// Cap nodes (right column)
+					// Category nodes — outer ring (rendered on top)
 					for _, n := range d.BlastRadius.CapNodes {
 						<circle
 							cx={ fmt.Sprintf("%d", n.X) }
 							cy={ fmt.Sprintf("%d", n.Y) }
-							r="7"
+							r={ fmt.Sprintf("%d", n.R) }
 							fill={ n.Color }
 						/>
+						if n.Count > 0 {
+							<text
+								x={ fmt.Sprintf("%d", n.X) }
+								y={ fmt.Sprintf("%d", n.Y+4) }
+								text-anchor="middle"
+								font-size="10"
+								font-weight="600"
+								font-family="'JetBrains Mono',monospace"
+								fill="white"
+							>{ fmt.Sprintf("%d", n.Count) }</text>
+						}
 						<text
-							x={ fmt.Sprintf("%d", n.X-14) }
-							y={ fmt.Sprintf("%d", n.Y+4) }
-							text-anchor="end"
+							x={ fmt.Sprintf("%d", n.LabelX) }
+							y={ fmt.Sprintf("%d", n.LabelY) }
+							text-anchor={ n.TextAnchor }
 							font-size="11"
-							font-family="var(--mono)"
-							fill="var(--fg)"
+							font-weight="500"
+							font-family="'JetBrains Mono',monospace"
+							fill="#0F172A"
 						>{ n.Label }</text>
 					}
 				</svg>
 
-				// Legend
-				<div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:16px;padding-top:12px;border-top:0.5px solid var(--border)">
-					for _, cat := range []string{"external_dependency","network_access","database_operation","filesystem_operation","privilege_pattern","external_api","llm_execution"} {
-						<span style="display:flex;align-items:center;gap:4px;font-size:11px">
-							<span style={ "width:10px;height:10px;border-radius:50%;display:inline-block;background:" + categoryColor(cat) }></span>
-							{ graphCapLabel(cat) }
-						</span>
-					}
+				// Ring labels
+				<div style="display:flex;justify-content:space-between;margin-top:12px;padding-top:10px;border-top:0.5px solid #E2E8F0;font-size:11px;color:#94A3B8">
+					<span>Inner ring: repositories · count = confirmed capabilities</span>
+					<span>Outer ring: capability categories · count = total caps</span>
 				</div>
 			</div>
+
+			// Capability detail list — every confirmed cap grouped by repo
+			if len(d.Capabilities) > 0 {
+				<div style="margin-top:16px">
+					<div style="font-size:11px;font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.08em;margin-bottom:10px">Confirmed capabilities</div>
+					<div class="table-wrap">
+						<table class="graph-table" style="font-size:12px">
+							<thead>
+								<tr>
+									<th>Repository</th>
+									<th>Capability</th>
+									<th>Category</th>
+									<th>Confirmed by</th>
+								</tr>
+							</thead>
+							<tbody>
+								for _, cap := range d.Capabilities {
+									<tr>
+										<td style="font-family:var(--font-mono);font-size:11px">{ cap.RepoFullName }</td>
+										<td style="font-weight:500">{ cap.Name }</td>
+										<td><span class={ graphCapBadgeClass(cap.Category) }>{ graphCapLabel(cap.Category) }</span></td>
+										<td style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">{ "@" + cap.ConfirmedBy }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				</div>
+			}
 		}
 	</div>
 }

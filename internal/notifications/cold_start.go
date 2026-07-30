@@ -53,7 +53,7 @@ Open a pull request in any connected repository to see TASS in action — it wil
 Review your capability dashboard: %s
 
 —
-TASS — Trusted AI Security Scanner
+TASS — Capability Governance
 `, login, dashboardURL)
 
 	msg := "From: " + cfg.From + "\r\n" +

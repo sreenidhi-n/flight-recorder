@@ -89,7 +89,11 @@ func (h *DocsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		login = sess.GitHubLogin
 		avatar = sess.AvatarURL
 	}
-	render(w, r, http.StatusOK, templates.Docs(templates.DocsPageData{Login: login, Avatar: avatar}))
+	render(w, r, http.StatusOK, templates.Docs(templates.DocsPageData{
+		Nav:    buildNav(login, avatar, "docs", 0),
+		Login:  login,
+		Avatar: avatar,
+	}))
 }
 
 // VerifyPageHandler serves GET /verify/{scan-id}.
@@ -164,9 +168,16 @@ func (h *VerifyPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		prURL = fmt.Sprintf("https://github.com/%s/pull/%d", scan.FullName, scan.PRNumber)
 	}
 
+	// Fetch pending count for nav badge.
+	var pendingCount int
+	if inst, _ := h.store.GetInstallationByLogin(ctx, sess.GitHubLogin); inst != nil {
+		pendingCount = h.store.CountPendingScans(ctx, inst.ID)
+	}
+
 	data := templates.VerifyPageData{
 		Scan:            scan,
 		Decisions:       decMap,
+		Nav:             buildNav(sess.GitHubLogin, sess.AvatarURL, "pending", pendingCount),
 		Login:           sess.GitHubLogin,
 		Avatar:          sess.AvatarURL,
 		BaseURL:         h.baseURL,
@@ -250,9 +261,15 @@ func (h *DashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		soloMode, _ = h.store.GetInstallationSoloMode(ctx, instID)
 	}
 
+	var pendingCount int
+	if instID > 0 {
+		pendingCount = h.store.CountPendingScans(ctx, instID)
+	}
+
 	data := templates.DashboardData{
 		Login:         sess.GitHubLogin,
 		Avatar:        sess.AvatarURL,
+		Nav:           buildNav(sess.GitHubLogin, sess.AvatarURL, "dashboard", pendingCount),
 		OrgName:       sess.GitHubLogin,
 		AppInstallURL: installURL,
 		SoloMode:      soloMode,
@@ -273,20 +290,58 @@ func (h *DashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			data.RecentScans = recentScans
 		}
 
+		// Fetch governance state maps upfront so repo table rows can be populated in one pass.
+		baselineStatus, bsErr := h.store.GetBaselineStatusByInstallation(ctx, instID)
+		if bsErr != nil {
+			slog.Error("dashboard: get baseline status", "installation_id", instID, "error", bsErr)
+			baselineStatus = map[int64]string{}
+		}
+		unreviewedMerged, umErr := h.store.GetUnreviewedMergedCountByInstallation(ctx, instID)
+		if umErr != nil {
+			slog.Error("dashboard: get unreviewed merged", "installation_id", instID, "error", umErr)
+			unreviewedMerged = map[int64]int{}
+		}
+		unanalyzedReach, urErr := h.store.GetUnanalyzedReachCountByInstallation(ctx, instID)
+		if urErr != nil {
+			slog.Error("dashboard: get unanalyzed reach", "installation_id", instID, "error", urErr)
+			unanalyzedReach = map[int64]int{}
+		}
+
+		// T-4b + per-repo reverted_present from GetUnreviewed (already computed there).
+		revertedPresent := map[int64]int{}
+		if agg, err := h.store.GetUnreviewed(ctx, instID); err == nil && agg != nil {
+			for _, r := range agg.Repos {
+				data.UnreviewedTotal += r.UnreviewedCount
+				if r.OldestUnreviewedDays > data.OldestUnreviewedDays {
+					data.OldestUnreviewedDays = r.OldestUnreviewedDays
+				}
+				revertedPresent[r.RepoID] = r.RevertedPresentCount
+				data.TotalReverterPresent += r.RevertedPresentCount
+			}
+		}
+
 		repoStats, err := h.store.GetRepoStatsByInstallation(ctx, instID)
 		if err != nil {
 			slog.Error("dashboard: get repo stats", "installation_id", instID, "error", err)
 		} else {
 			rows := make([]templates.RepoStatRow, len(repoStats))
 			for i, rs := range repoStats {
+				umc := unreviewedMerged[rs.RepoID]
+				urc := unanalyzedReach[rs.RepoID]
 				rows[i] = templates.RepoStatRow{
-					FullName:     rs.FullName,
-					RepoID:       rs.RepoID,
-					TotalScans:   rs.TotalScans,
-					TotalCaps:    rs.TotalCaps,
-					ConfirmCount: rs.ConfirmCount,
-					RevertCount:  rs.RevertCount,
+					FullName:              rs.FullName,
+					RepoID:                rs.RepoID,
+					TotalScans:            rs.TotalScans,
+					TotalCaps:             rs.TotalCaps,
+					ConfirmCount:          rs.ConfirmCount,
+					RevertCount:           rs.RevertCount,
+					BaselineStatus:        baselineStatus[rs.RepoID],
+					UnreviewedMergedCount: umc,
+					ReverterPresentCount:  revertedPresent[rs.RepoID],
+					UnanalyzedReachCount:  urc,
 				}
+				data.TotalUnreviewedMerged += umc
+				data.TotalUnanalyzedReach += urc
 			}
 			data.RepoStatsList = rows
 		}
@@ -369,14 +424,15 @@ func (h *RepoDashboardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	render(w, r, http.StatusOK, templates.RepoDashboard(sess.GitHubLogin, sess.AvatarURL, repoName, stats, repoID, netpolYAML, iamJSON))
 }
 
-// SetupHandler serves GET /setup?installation_id=N — post-install page.
+// SetupHandler serves GET /setup — post-install page and manual firstrun trigger.
 type SetupHandler struct {
 	store    storage.Store
 	sessions *auth.SessionStore
+	firstRun *gh.FirstRunPipeline
 }
 
-func NewSetupHandler(store storage.Store, sessions *auth.SessionStore) *SetupHandler {
-	return &SetupHandler{store: store, sessions: sessions}
+func NewSetupHandler(store storage.Store, sessions *auth.SessionStore, firstRun *gh.FirstRunPipeline) *SetupHandler {
+	return &SetupHandler{store: store, sessions: sessions, firstRun: firstRun}
 }
 
 func (h *SetupHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -388,19 +444,52 @@ func (h *SetupHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+
+	// If installation_id is in the query (GitHub redirect after install), use it.
+	// Otherwise, look up the installation by the logged-in user's login.
 	instIDStr := r.URL.Query().Get("installation_id")
 	instID, _ := strconv.ParseInt(instIDStr, 10, 64)
 
 	orgName := "your organization"
+	var inst *storage.Installation
+
 	if instID > 0 {
-		inst, _ := h.store.GetInstallation(ctx, instID)
-		if inst != nil {
-			orgName = inst.AccountLogin
-		}
+		inst, _ = h.store.GetInstallation(ctx, instID)
+	} else if login != "" {
+		inst, _ = h.store.GetInstallationByLogin(ctx, login)
+	}
+	if inst != nil {
+		orgName = inst.AccountLogin
+		instID = inst.ID
 	}
 
-	// Repos list comes from query param (set by the installation webhook redirect)
-	render(w, r, http.StatusOK, templates.Setup(login, avatar, orgName, nil))
+	// If no firstRun pipeline or no installation, just show the static page.
+	if h.firstRun == nil || instID == 0 {
+		render(w, r, http.StatusOK, templates.Setup(login, avatar, orgName, nil))
+		return
+	}
+
+	// Load repos from DB and run the firstrun pipeline (idempotent — skips repos that
+	// already have a manifest). SetupRepo is synchronous; DispatchBaseline is async.
+	storageRepos, _ := h.store.ListRepositoriesByInstallation(ctx, instID)
+
+	setupRepos := make([]templates.SetupRepo, 0, len(storageRepos))
+	for _, r := range storageRepos {
+		repo := gh.InstallationRepo{
+			ID:       r.ID,
+			FullName: r.FullName,
+		}
+		if err := h.firstRun.SetupRepo(ctx, instID, repo); err != nil {
+			slog.Warn("setup: firstrun SetupRepo failed", "repo", r.FullName, "error", err)
+		}
+		h.firstRun.DispatchBaseline(instID, repo)
+		setupRepos = append(setupRepos, templates.SetupRepo{
+			FullName: r.FullName,
+			PRURL:    "",
+		})
+	}
+
+	render(w, r, http.StatusOK, templates.Setup(login, avatar, orgName, setupRepos))
 }
 
 // UIVerifyHandler handles POST /ui/verify — the HTMX verify endpoint.
@@ -444,13 +533,14 @@ func (h *UIVerifyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess := auth.SessionFromStore(h.sessions, r)
-	decidedBy := "anonymous"
-	if sess != nil {
-		decidedBy = sess.GitHubLogin
+	if sess == nil {
+		http.Error(w, "authentication required to record a capability decision", http.StatusUnauthorized)
+		return
 	}
+	decidedBy := sess.GitHubLogin
 
 	// RBAC: require Approver (write) when cache and fetcher are configured.
-	if h.rbacCache != nil && h.fetchPerm != nil && sess != nil {
+	if h.rbacCache != nil && h.fetchPerm != nil {
 		scan, err := h.store.GetScan(r.Context(), scanID)
 		if err == nil && scan != nil && scan.FullName != "" {
 			parts := strings.SplitN(scan.FullName, "/", 2)
@@ -509,6 +599,47 @@ func (h *UIVerifyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	render(w, r, http.StatusOK, templates.CapabilityCardFragment(cap, dec, scanID, h.baseURL, result.AllDecided, scan, false))
 }
 
+// PendingListHandler serves GET /pending — the queue of pending scan reviews.
+type PendingListHandler struct {
+	store    storage.Store
+	sessions *auth.SessionStore
+}
+
+func NewPendingListHandler(store storage.Store, sessions *auth.SessionStore) *PendingListHandler {
+	return &PendingListHandler{store: store, sessions: sessions}
+}
+
+func (h *PendingListHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFrom(r)
+	if sess == nil {
+		http.Redirect(w, r, "/auth/github?return_to=/pending", http.StatusFound)
+		return
+	}
+
+	ctx := r.Context()
+	inst, _ := h.store.GetInstallationByLogin(ctx, sess.GitHubLogin)
+
+	var scans []storage.RecentScan
+	var pendingCount int
+	if inst != nil {
+		all, err := h.store.GetRecentScans(ctx, inst.ID, 100)
+		if err != nil {
+			slog.Error("pending list: get recent scans", "error", err)
+		}
+		for _, s := range all {
+			if s.Status == storage.StatusPending && s.NovelCount > 0 {
+				scans = append(scans, s)
+			}
+		}
+		pendingCount = len(scans)
+	}
+
+	render(w, r, http.StatusOK, templates.PendingListPage(templates.PendingListPageData{
+		Nav:   buildNav(sess.GitHubLogin, sess.AvatarURL, "pending", pendingCount),
+		Scans: scans,
+	}))
+}
+
 // AuditPageHandler serves GET /audit/{owner}/{repo} — the governance audit page.
 // Accepts both legacy numeric IDs (/audit/123) and owner/repo form (/audit/org/repo).
 type AuditPageHandler struct {
@@ -531,13 +662,86 @@ func (h *AuditPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx := r.Context()
 	path := strings.TrimPrefix(r.URL.Path, "/audit/")
-	if path == "" {
+
+	// Resolve installation for the session.
+	inst, _ := h.store.GetInstallationByLogin(ctx, sess.GitHubLogin)
+	if inst == nil {
 		http.Redirect(w, r, "/dashboard", http.StatusFound)
 		return
 	}
 
-	ctx := r.Context()
+	// Collect all repo names for the selector dropdown.
+	allRepoObjs, _ := h.store.ListRepositoriesByInstallation(ctx, inst.ID)
+	allRepoNames := make([]string, len(allRepoObjs))
+	for i, r := range allRepoObjs {
+		allRepoNames[i] = r.FullName
+	}
+
+	q := r.URL.Query()
+	fromStr := q.Get("from")
+	toStr := q.Get("to")
+	devFilter := q.Get("developer")
+	catFilter := q.Get("category")
+	decFilter := q.Get("decision")
+
+	auditPending := h.store.CountPendingScans(ctx, inst.ID)
+	nav := buildNav(sess.GitHubLogin, sess.AvatarURL, "audit", auditPending)
+
+	// ── All-repos path (/audit with no repo) ─────────────────────────────────
+	if path == "" {
+		reviewed, total, _ := h.store.GetReviewCoverageForInstallation(ctx, inst.ID)
+		var coveragePct float64
+		if total > 0 {
+			coveragePct = float64(reviewed) / float64(total) * 100
+			if coveragePct > 100 {
+				coveragePct = 100
+			}
+		}
+		medianRate, _ := h.store.GetRubberStampRiskForInstallation(ctx, inst.ID)
+		risk := rubberStampRisk(medianRate)
+
+		rows, hasMore, _ := h.store.GetDecisionHistoryForInstallation(ctx, inst.ID,
+			devFilter, catFilter, decFilter, auditPageLimit, time.Time{}, "")
+
+		var nextCursorTime, nextCursorID string
+		if hasMore && len(rows) > 0 {
+			last := rows[len(rows)-1]
+			nextCursorTime = last.DecidedAt.UTC().Format(time.RFC3339)
+			nextCursorID = last.DecisionID
+		}
+
+		data := templates.AuditPageData{
+			Login:           sess.GitHubLogin,
+			Avatar:          sess.AvatarURL,
+			Nav:             nav,
+			RepoName:        "", // all repos
+			AllRepos:        allRepoNames,
+			DateFrom:        fromStr,
+			DateTo:          toStr,
+			ReviewedCount:   reviewed,
+			TotalCount:      total,
+			CoveragePct:     coveragePct,
+			RubberStampRisk: risk,
+			MedianRate:      medianRate,
+			Rows:            rows,
+			HasMore:         hasMore,
+			NextCursorTime:  nextCursorTime,
+			NextCursorID:    nextCursorID,
+			DeveloperFilter: devFilter,
+			CategoryFilter:  catFilter,
+			DecisionFilter:  decFilter,
+		}
+		if r.Header.Get("HX-Request") == "true" {
+			render(w, r, http.StatusOK, templates.AuditContent(data))
+			return
+		}
+		render(w, r, http.StatusOK, templates.Audit(data))
+		return
+	}
+
+	// ── Single-repo path (/audit/{owner}/{repo}) ──────────────────────────────
 
 	// Resolve repo: try numeric ID first (backward compat), then owner/repo string.
 	var repo *storage.Repository
@@ -567,13 +771,6 @@ func (h *AuditPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	q := r.URL.Query()
-	fromStr := q.Get("from")
-	toStr := q.Get("to")
-	devFilter := q.Get("developer")
-	catFilter := q.Get("category")
-	decFilter := q.Get("decision")
-
 	reviewed, total, _ := h.store.GetReviewCoverage(ctx, repo.ID)
 	var coveragePct float64
 	if total > 0 {
@@ -601,7 +798,9 @@ func (h *AuditPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	data := templates.AuditPageData{
 		Login:           sess.GitHubLogin,
 		Avatar:          sess.AvatarURL,
+		Nav:             nav,
 		RepoName:        repo.FullName,
+		AllRepos:        allRepoNames,
 		DateFrom:        fromStr,
 		DateTo:          toStr,
 		ReviewedCount:   reviewed,
@@ -710,8 +909,13 @@ func (h *GraphPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sortBy := q.Get("sort_by")
 	sortDir := q.Get("sort_dir")
 	viewMode := q.Get("view")
+	isHX := r.Header.Get("HX-Request") == "true"
 	if viewMode == "" {
-		viewMode = "table"
+		if isHX {
+			viewMode = "table" // sort/filter/pagination HTMX requests default to table
+		} else {
+			viewMode = "blast" // full-page load defaults to graph view
+		}
 	}
 	cursorTimeStr := q.Get("cursor_time")
 	cursorID := q.Get("cursor_id")
@@ -799,32 +1003,74 @@ func (h *GraphPageHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	allRepos, _ := h.store.ListRepoNamesForInstallation(ctx, instID)
 
+	var graphPending int
+	if instID > 0 {
+		graphPending = h.store.CountPendingScans(ctx, instID)
+	}
+
+	// Governance findings: fetch per-repo counts for graph findings section.
+	unreviewedMergedByRepo := map[string]int{}
+	reverterPresentByRepo := map[string]int{}
+	unanalyzedReachByRepo := map[string]int{}
+	if instID > 0 {
+		// Resolve repo IDs to full_names (shared across multiple ID-keyed maps below).
+		graphRepos, _ := h.store.ListRepositoriesByInstallation(ctx, instID)
+		graphRepoNameByID := make(map[int64]string, len(graphRepos))
+		for _, repo := range graphRepos {
+			graphRepoNameByID[repo.ID] = repo.FullName
+		}
+
+		if umCounts, err := h.store.GetUnreviewedMergedCountByInstallation(ctx, instID); err == nil {
+			for repoID, cnt := range umCounts {
+				if cnt > 0 {
+					unreviewedMergedByRepo[graphRepoNameByID[repoID]] = cnt
+				}
+			}
+		}
+		if urCounts, err := h.store.GetUnanalyzedReachCountByInstallation(ctx, instID); err == nil {
+			for repoID, cnt := range urCounts {
+				if cnt > 0 {
+					unanalyzedReachByRepo[graphRepoNameByID[repoID]] = cnt
+				}
+			}
+		}
+		if agg, err := h.store.GetUnreviewed(ctx, instID); err == nil && agg != nil {
+			for _, r := range agg.Repos {
+				if r.RevertedPresentCount > 0 {
+					reverterPresentByRepo[r.FullName] = r.RevertedPresentCount
+				}
+			}
+		}
+	}
+
 	data := templates.GraphPageData{
-		Login:            sess.GitHubLogin,
-		Avatar:           sess.AvatarURL,
-		AllRepos:         allRepos,
-		FilterCategories: filterCats,
-		FilterRepos:      filterRepos,
-		FilterFrom:       filterFrom,
-		FilterTo:         filterTo,
-		FilterBy:         filterBy,
-		FilterSearch:     filterSearch,
-		Capabilities:     caps,
-		HasMore:          hasMore,
-		NextCursorTime:   nextCursorTime,
-		NextCursorID:     nextCursorID,
-		PageSize:         pageSize,
-		SortBy:           sortBy,
-		SortDir:          sortDir,
-		ViewMode:         viewMode,
+		Nav:                    buildNav(sess.GitHubLogin, sess.AvatarURL, "graph", graphPending),
+		Login:                  sess.GitHubLogin,
+		Avatar:                 sess.AvatarURL,
+		AllRepos:               allRepos,
+		FilterCategories:       filterCats,
+		FilterRepos:            filterRepos,
+		FilterFrom:             filterFrom,
+		FilterTo:               filterTo,
+		FilterBy:               filterBy,
+		FilterSearch:           filterSearch,
+		Capabilities:           caps,
+		HasMore:                hasMore,
+		NextCursorTime:         nextCursorTime,
+		NextCursorID:           nextCursorID,
+		PageSize:               pageSize,
+		SortBy:                 sortBy,
+		SortDir:                sortDir,
+		ViewMode:               viewMode,
+		UnreviewedMergedByRepo: unreviewedMergedByRepo,
+		ReverterPresentByRepo:  reverterPresentByRepo,
+		UnanalyzedReachByRepo:  unanalyzedReachByRepo,
 	}
 
 	// Pre-compute blast radius when the view is active
 	if viewMode == "blast" {
 		data.BlastRadius = templates.BuildBlastRadius(caps)
 	}
-
-	isHX := r.Header.Get("HX-Request") == "true"
 
 	switch {
 	case isHX && isAppend:
@@ -1032,6 +1278,17 @@ func fromRFC3339(t time.Time) string {
 		return ""
 	}
 	return t.UTC().Format(time.RFC3339)
+}
+
+// buildNav constructs a NavData for a page handler.
+// pendingCount is fetched from the store when store and instID are non-zero.
+func buildNav(login, avatar, currentPage string, pendingCount int) templates.NavData {
+	return templates.NavData{
+		Login:        login,
+		Avatar:       avatar,
+		CurrentPage:  currentPage,
+		PendingCount: pendingCount,
+	}
 }
 
 // --- render helper ---

@@ -12,9 +12,11 @@ import (
 type AuditPageData struct {
 	Login           string
 	Avatar          string
-	RepoName        string
-	DateFrom        string // "2006-01-02" filter bound
-	DateTo          string // "2006-01-02" filter bound
+	Nav             NavData
+	RepoName        string   // "" means "All repositories"
+	AllRepos        []string // all repo names in the install, for the selector
+	DateFrom        string   // "2006-01-02" filter bound
+	DateTo          string   // "2006-01-02" filter bound
 	ReviewedCount   int
 	TotalCount      int
 	CoveragePct     float64 // 0–100
@@ -34,9 +36,25 @@ type AuditPageData struct {
 
 // Audit renders the full /audit/:repo governance page.
 templ Audit(d AuditPageData) {
-	@Page("Capability Governance Audit — "+d.RepoName, d.Login, d.Avatar) {
+	@Page("Capability Governance Audit — "+d.RepoName, d.Nav) {
 		@AuditContent(d)
 	}
+}
+
+// auditBaseURL returns the HTMX target URL for filter forms — /audit or /audit/{repo}.
+func auditBaseURL(repoName string) string {
+	if repoName == "" {
+		return "/audit"
+	}
+	return "/audit/" + repoName
+}
+
+// auditTitle returns the page heading.
+func auditTitle(repoName string) string {
+	if repoName == "" {
+		return "Capability Governance Audit — All Repositories"
+	}
+	return "Capability Governance Audit — " + auditRepoShort(repoName)
 }
 
 // AuditContent is the swappable inner section (returned for HTMX filter requests).
@@ -45,9 +63,31 @@ templ AuditContent(d AuditPageData) {
 		<!-- PAGE HEADER -->
 		<div class="audit-page-header">
 			<div class="audit-header-left">
-				<div class="audit-breadcrumb">{ auditOrgName(d.RepoName) } / { auditRepoShort(d.RepoName) } / Audit Trail</div>
+				<div class="audit-breadcrumb">
+					if d.RepoName != "" {
+						{ auditOrgName(d.RepoName) } / { auditRepoShort(d.RepoName) } / Audit Trail
+					} else {
+						All Repositories / Audit Trail
+					}
+				</div>
+
+				<!-- Repo selector -->
+				if len(d.AllRepos) > 0 {
+					<div style="margin:8px 0">
+						<select
+							onchange="window.location.href='/audit'+(this.value?'/'+this.value:'')"
+							style="padding:5px 10px;border:0.5px solid var(--card-border);border-radius:6px;background:var(--card-bg);color:var(--text-primary);font-size:13px;font-family:var(--font-body);cursor:pointer"
+						>
+							<option value="" selected?={ d.RepoName == "" }>All repositories</option>
+							for _, repo := range d.AllRepos {
+								<option value={ repo } selected?={ d.RepoName == repo }>{ repo }</option>
+							}
+						</select>
+					</div>
+				}
+
 				<div class="audit-date-range">
-					<form hx-get={ fmt.Sprintf("/audit/%s", d.RepoName) }
+					<form hx-get={ auditBaseURL(d.RepoName) }
 						hx-target="#audit-content"
 						hx-push-url="true"
 						style="display:inline-flex;align-items:center;gap:6px">
@@ -61,21 +101,23 @@ templ AuditContent(d AuditPageData) {
 						<input type="hidden" name="decision" value={ d.DecisionFilter }/>
 					</form>
 				</div>
-				<h2 class="audit-title">Capability Governance Audit — { auditRepoShort(d.RepoName) }</h2>
+				<h2 class="audit-title">{ auditTitle(d.RepoName) }</h2>
 			</div>
 			<div class="audit-export-block">
-				<form method="POST" action={ templ.SafeURL(fmt.Sprintf("/api/audit/%s/export", d.RepoName)) }>
-					<button type="submit" class="export-btn">Export Audit Report ↓</button>
-				</form>
-				<div class="export-annotation">Generates PDF + CSV evidence package</div>
+				if d.RepoName != "" {
+					<form method="POST" action={ templ.SafeURL(fmt.Sprintf("/api/audit/%s/export", d.RepoName)) }>
+						<button type="submit" class="export-btn">Export Audit Report ↓</button>
+					</form>
+					<div class="export-annotation">Generates PDF + CSV evidence package</div>
+				}
 			</div>
 		</div>
 
 		<!-- HERO COMPLIANCE CARD -->
-		<div class="hero-card">
-			<div class="hero-col hero-col-left">
+		<div class="card audit-hero-card">
+			<div class="audit-hero-col">
 				<div class="metric-label">REVIEW COVERAGE</div>
-				<div class="coverage-value">{ fmt.Sprintf("%.1f", d.CoveragePct) }%</div>
+				<div class="coverage-pct">{ fmt.Sprintf("%.1f", d.CoveragePct) }%</div>
 				<div class="coverage-subtitle">
 					{ fmt.Sprintf("%d of %d", d.ReviewedCount, d.TotalCount) } detected capabilities formally reviewed
 				</div>
@@ -83,26 +125,26 @@ templ AuditContent(d AuditPageData) {
 					<div class="coverage-fill" style={ fmt.Sprintf("width:%.1f%%", clampPct(d.CoveragePct)) }></div>
 				</div>
 			</div>
-			<div class="hero-divider"></div>
-			<div class="hero-col hero-col-center">
+			<div class="audit-hero-col">
 				<div class="metric-label">RUBBER-STAMP RISK</div>
-				<div class={ "risk-value risk-" + strings.ToLower(d.RubberStampRisk) }>{ d.RubberStampRisk }</div>
+				<div class={ "risk-value risk-value--" + strings.ToLower(d.RubberStampRisk) }>{ d.RubberStampRisk }</div>
 				<div class="metric-sub">Median override rate: { fmt.Sprintf("%.0f", d.MedianRate*100) }%</div>
 			</div>
-			<div class="hero-divider"></div>
-			<div class="hero-col hero-col-right">
+			<div class="audit-hero-col">
 				<div class="metric-label">MANIFEST VERSION</div>
-				<div class="manifest-version-value">v{ fmt.Sprintf("%d", d.ManifestVersion) }</div>
-				<div class="metric-sub">Last updated { d.ManifestUpdated.Format("2006-01-02") }</div>
+				<div class="manifest-version">v{ fmt.Sprintf("%d", d.ManifestVersion) }</div>
+				<div class="manifest-date">Last updated { d.ManifestUpdated.Format("2006-01-02") }</div>
 				<div class="manifest-sha">sha: { shortSHA(d.ManifestSHA) }</div>
 			</div>
 		</div>
 
-		<!-- COMPLIANCE BADGES -->
-		<div class="compliance-badges-row">
-			<span class="compliance-badge" title="Deny-all, permit-by-exception capability control">NIST CM-7(5)</span>
-			<span class="compliance-badge" title="Tamper-evident audit trail with non-repudiation">NIST AU-10(3)</span>
-			<span class="compliance-badge" title="Logical access controls with documented authorization">SOC2 CC6.1</span>
+		<!-- COMPLIANCE CHIPS -->
+		<div class="compliance-chips">
+			<span class="compliance-chip" title="Deny-all, permit-by-exception capability control">NIST CM-7(5)</span>
+			<span class="compliance-chips-sep">·</span>
+			<span class="compliance-chip" title="Tamper-evident audit trail with non-repudiation">NIST AU-10(3)</span>
+			<span class="compliance-chips-sep">·</span>
+			<span class="compliance-chip" title="Logical access controls with documented authorization">SOC2 CC6.1</span>
 		</div>
 
 		<!-- DECISION HISTORY TABLE -->
@@ -110,7 +152,7 @@ templ AuditContent(d AuditPageData) {
 			<div class="metric-label">CAPABILITY DECISION HISTORY</div>
 			<div class="audit-filters">
 				<select name="developer"
-					hx-get={ fmt.Sprintf("/audit/%s", d.RepoName) }
+					hx-get={ auditBaseURL(d.RepoName) }
 					hx-target="#audit-content"
 					hx-push-url="true"
 					hx-include="[name='category'],[name='decision'],[name='from'],[name='to']"
@@ -123,7 +165,7 @@ templ AuditContent(d AuditPageData) {
 				<input type="hidden" name="from" value={ d.DateFrom }/>
 				<input type="hidden" name="to" value={ d.DateTo }/>
 				<select name="category"
-					hx-get={ fmt.Sprintf("/audit/%s", d.RepoName) }
+					hx-get={ auditBaseURL(d.RepoName) }
 					hx-target="#audit-content"
 					hx-push-url="true"
 					hx-include="[name='developer'],[name='decision'],[name='from'],[name='to']"
@@ -138,7 +180,7 @@ templ AuditContent(d AuditPageData) {
 					<option value="llm_execution" selected?={ d.CategoryFilter == "llm_execution" }>LLM Execution</option>
 				</select>
 				<select name="decision"
-					hx-get={ fmt.Sprintf("/audit/%s", d.RepoName) }
+					hx-get={ auditBaseURL(d.RepoName) }
 					hx-target="#audit-content"
 					hx-push-url="true"
 					hx-include="[name='developer'],[name='category'],[name='from'],[name='to']"
@@ -150,15 +192,19 @@ templ AuditContent(d AuditPageData) {
 			</div>
 		</div>
 
-		<div class="table-wrap">
-			<table class="decision-table">
+		<div class="audit-table-wrap">
+			<table class="audit-table">
 				<thead>
 					<tr>
+						if d.RepoName == "" {
+							<th>REPOSITORY</th>
+						}
 						<th>TIMESTAMP</th>
 						<th>CAPABILITY ID</th>
 						<th>CATEGORY</th>
 						<th>DECISION</th>
 						<th>REVIEWER</th>
+						<th>PR</th>
 						<th>JUSTIFICATION</th>
 						<th></th>
 					</tr>
@@ -186,15 +232,30 @@ templ AuditContent(d AuditPageData) {
 }
 
 // AuditDecisionRows renders only the <tr> elements — used for both full render and "load more" HTMX appends.
+// repoName == "" signals cross-repo mode: a Repository column is prepended.
 templ AuditDecisionRows(rows []storage.CapabilityDecisionRow, repoName string) {
 	for _, row := range rows {
 		<tr class={ auditRowClass(row.Decision) }>
-			<td class="ts-cell">{ row.DecidedAt.UTC().Format("2006-01-02 15:04 UTC") }</td>
-			<td class="cap-id-cell">{ row.CapabilityID }</td>
-			<td><span class={ "cap-badge " + auditCategoryBadgeClass(row.Category) }>{ auditCategoryLabel(row.Category) }</span></td>
-			<td class={ "decision-cell decision-" + row.Decision }>{ auditDecisionLabel(row.Decision) }</td>
-			<td class="reviewer-cell">{ row.ReviewerEmail }</td>
-			<td class="justification-cell">
+			if repoName == "" {
+				<td class="audit-cap-id" style="font-size:11px">
+					<a href={ templ.SafeURL("/audit/" + row.RepoFullName) } style="color:var(--blue)">{ row.RepoFullName }</a>
+				</td>
+			}
+			<td class="audit-ts">{ row.DecidedAt.UTC().Format("2006-01-02 15:04 UTC") }</td>
+			<td class="audit-cap-id">{ row.CapabilityID }</td>
+			<td><span class={ auditCategoryBadgeClass(row.Category) }>{ auditCategoryLabel(row.Category) }</span></td>
+			<td class={ "decision--" + row.Decision }>{ auditDecisionLabel(row.Decision) }</td>
+			<td class="audit-reviewer">{ row.ReviewerLogin }</td>
+			<td class="audit-pr-status">
+				if row.PRMerged == nil {
+					<span class="badge badge--gray" title="pre-T-15, merge state unknown">—</span>
+				} else if *row.PRMerged {
+					<span class="badge badge--green" title="PR was merged">merged</span>
+				} else {
+					<span class="badge badge--red" title="PR was abandoned; attestation did not land">abandoned</span>
+				}
+			</td>
+			<td class="audit-justification">
 				if len(row.JustificationFull) > 0 {
 					<details>
 						<summary class="justification-summary">{ truncateJust(row.JustificationFull, 60) }</summary>
@@ -204,7 +265,7 @@ templ AuditDecisionRows(rows []storage.CapabilityDecisionRow, repoName string) {
 			</td>
 			<td>
 				if row.ManifestDiffURL != "" {
-					<a href={ templ.SafeURL(row.ManifestDiffURL) } target="_blank" class="diff-link" title="View Commit">↗</a>
+					<a href={ templ.SafeURL(row.ManifestDiffURL) } target="_blank" class="audit-diff-link" title="View Commit">↗</a>
 				}
 			</td>
 		</tr>
@@ -218,7 +279,7 @@ templ AuditDecisionDetail(row storage.CapabilityDecisionRow) {
 			<div class="detail-content">
 				<strong>Full justification:</strong>
 				<p>{ row.JustificationFull }</p>
-				<span class="detail-meta">PR #{ fmt.Sprintf("%d", row.PRNumber) } · { row.ReviewerEmail } · { row.DecidedAt.UTC().Format("2006-01-02 15:04 UTC") }</span>
+				<span class="detail-meta">PR #{ fmt.Sprintf("%d", row.PRNumber) } · { row.ReviewerLogin } · { row.DecidedAt.UTC().Format("2006-01-02 15:04 UTC") }</span>
 			</div>
 		</td>
 	</tr>
@@ -268,7 +329,7 @@ func truncateJust(s string, n int) string {
 
 func auditRowClass(decision string) string {
 	if decision == "reverted" {
-		return "row-reverted"
+		return "row--reverted"
 	}
 	return ""
 }
@@ -283,21 +344,21 @@ func auditDecisionLabel(decision string) string {
 func auditCategoryBadgeClass(cat string) string {
 	switch cat {
 	case "external_dependency":
-		return "dep"
+		return "cap-badge--dependency"
 	case "external_api":
-		return "net"
+		return "cap-badge--network"
 	case "network_access":
-		return "net"
+		return "cap-badge--network"
 	case "database_operation":
-		return "db"
+		return "cap-badge--database"
 	case "filesystem_operation":
-		return "fs"
+		return "cap-badge--filesystem"
 	case "privilege_pattern":
-		return "priv"
+		return "cap-badge--privilege"
 	case "llm_execution":
-		return "priv"
+		return "cap-badge--privilege"
 	default:
-		return "net"
+		return "cap-badge--network"
 	}
 }
 

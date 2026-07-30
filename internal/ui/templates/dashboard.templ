@@ -8,28 +8,38 @@ import (
 
 // DashboardData bundles everything needed for the org-level dashboard.
 type DashboardData struct {
-	Login          string
-	Avatar         string
-	OrgName        string
-	Stats          *storage.InstallationStats
-	RepoStatsList  []RepoStatRow
-	RecentScans    []storage.RecentScan
-	AppInstallURL  string // https://github.com/apps/{slug}/installations/new — empty if slug unset
-	SoloMode       bool   // true when the installation has exactly one collaborator
+	Login               string
+	Avatar              string
+	Nav                 NavData
+	OrgName             string
+	Stats               *storage.InstallationStats
+	RepoStatsList       []RepoStatRow
+	RecentScans         []storage.RecentScan
+	AppInstallURL       string // https://github.com/apps/{slug}/installations/new — empty if slug unset
+	SoloMode            bool   // true when the installation has exactly one collaborator
+	UnreviewedTotal     int    // T-4b: total unreviewed caps across all repos
+	OldestUnreviewedDays int   // T-4b: oldest unreviewed cap in days
+	TotalUnreviewedMerged int  // caps shipped to prod without a review decision (governance finding)
+	TotalReverterPresent  int  // caps reverted but still present in codebase (contradiction)
+	TotalUnanalyzedReach  int  // reconciliation: egress with no static declared capability
 }
 
 type RepoStatRow struct {
-	FullName     string
-	RepoID       int64
-	TotalScans   int
-	TotalCaps    int
-	ConfirmCount int
-	RevertCount  int
+	FullName             string
+	RepoID               int64
+	TotalScans           int
+	TotalCaps            int
+	ConfirmCount         int
+	RevertCount          int
+	BaselineStatus        string // "none" | "pending" | "in_progress" | "complete"
+	UnreviewedMergedCount int    // caps shipped to prod without a review decision
+	ReverterPresentCount  int    // caps where human said revert but cap is still present
+	UnanalyzedReachCount  int    // reconciliation: egress with no static declared capability
 }
 
 // Dashboard renders the org-level analytics page.
 templ Dashboard(d DashboardData) {
-	@Page("Dashboard", d.Login, d.Avatar) {
+	@Page("Dashboard", d.Nav) {
 		<div class="page-header" style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px">
 			<div>
 				<h2>Dashboard</h2>
@@ -50,7 +60,7 @@ templ Dashboard(d DashboardData) {
 				if d.AppInstallURL != "" {
 					<a href={ templ.SafeURL(d.AppInstallURL) }
 						target="_blank" rel="noopener"
-						class="btn btn-primary"
+						class="btn"
 						style="font-size:13px;padding:6px 16px;white-space:nowrap">
 						+ Add repos
 					</a>
@@ -59,32 +69,81 @@ templ Dashboard(d DashboardData) {
 		</div>
 
 		if d.Stats != nil {
-			<div class="stats-grid">
-				<div class="stat-card">
-					<div class="stat-val">{ fmt.Sprintf("%d", d.Stats.TotalRepos) }</div>
-					<div class="stat-label">Repositories</div>
-				</div>
-				<div class="stat-card">
-					<div class="stat-val">{ fmt.Sprintf("%d", d.Stats.TotalScans) }</div>
-					<div class="stat-label">Total scans</div>
-				</div>
-				<div class="stat-card">
-					<div class="stat-val">{ fmt.Sprintf("%d", d.Stats.TotalCaps) }</div>
-					<div class="stat-label">Capabilities detected</div>
-				</div>
-				<div class="stat-card">
-					<div class="stat-val" style={ confirmRateStyle(d.Stats.ConfirmCount, d.Stats.TotalCaps) }>
-						{ confirmRate(d.Stats.ConfirmCount, d.Stats.TotalCaps) }%
+			<div class="stat-cards-row">
+				if critDev := findCritDev(d.Stats.ByDeveloper); critDev != "" {
+					<div class="stat-card stat-card--anomaly">
+						<div class="stat-card-badge stat-card-badge--crit">ANOMALY</div>
+						<div class="stat-anomaly-label">Highest-risk reviewer</div>
+						<div class="stat-anomaly-value">{ "@" + critDev + " · " + devRate(d.Stats.ByDeveloper[critDev].ConfirmCount, d.Stats.ByDeveloper[critDev].RevertCount) + " confirm rate" }</div>
 					</div>
-					<div class="stat-label">Confirm rate</div>
+				} else {
+					<div class="stat-card">
+						<div class="stat-card-badge stat-card-badge--optimal">NORMAL</div>
+						<div class="stat-big-number">{ fmt.Sprintf("%d", d.Stats.TotalRepos) }</div>
+						<div class="stat-label">Repositories tracked</div>
+					</div>
+				}
+				<div class="stat-card">
+					<div class="stat-card-badge stat-card-badge--neutral">QUEUE</div>
+					<div class="stat-big-number">{ fmt.Sprintf("%d", pendingCount(d.Stats)) }</div>
+					<div class="stat-label">Capabilities pending review</div>
 				</div>
+				<div class="stat-card">
+					<div class="stat-card-badge stat-card-badge--optimal">AUDIT HEALTH</div>
+					<div class="stat-big-number">{ fmt.Sprintf("%d", reviewCoverage(d.Stats)) }%</div>
+					<div class="stat-label">Review coverage</div>
+				</div>
+				if d.UnreviewedTotal > 0 {
+					<div class="stat-card">
+						<div class="stat-card-badge stat-card-badge--crit">PRESSURE</div>
+						<div class="stat-big-number">{ fmt.Sprintf("%d", d.UnreviewedTotal) }</div>
+						<div class="stat-label">Unreviewed caps</div>
+						if d.OldestUnreviewedDays > 7 {
+							<div style="color:var(--red);font-size:11px;margin-top:4px">oldest: { fmt.Sprintf("%d days", d.OldestUnreviewedDays) }</div>
+						}
+					</div>
+				} else {
+					<div class="stat-card">
+						<div class="stat-card-badge stat-card-badge--optimal">CLEAR</div>
+						<div class="stat-big-number">0</div>
+						<div class="stat-label">Unreviewed caps</div>
+					</div>
+				}
 			</div>
+			// Governance findings row — only shown when there are active findings.
+			// Three visual kinds: SEVERITY (amber), CONTRADICTION (crimson).
+			// Both cards carry icon + label so the distinction survives grayscale.
+			if d.TotalUnreviewedMerged > 0 || d.TotalReverterPresent > 0 || d.TotalUnanalyzedReach > 0 {
+				<div class="stat-cards-row" style="margin-top:-20px">
+					if d.TotalUnanalyzedReach > 0 {
+						<div class="stat-card stat-card--severity">
+							<div class="stat-card-badge stat-card-badge--severity">⚠ HIGH SEVERITY</div>
+							<div class="stat-big-number" style="color:var(--amber)">{ fmt.Sprintf("%d", d.TotalUnanalyzedReach) }</div>
+							<div class="stat-label">Unanalyzed reach — egress observed with no declared capability</div>
+						</div>
+					}
+					if d.TotalUnreviewedMerged > 0 {
+						<div class="stat-card stat-card--severity">
+							<div class="stat-card-badge stat-card-badge--severity">⚠ HIGH SEVERITY</div>
+							<div class="stat-big-number" style="color:var(--amber)">{ fmt.Sprintf("%d", d.TotalUnreviewedMerged) }</div>
+							<div class="stat-label">Shipped without review — merged PRs with no governance decision</div>
+						</div>
+					}
+					if d.TotalReverterPresent > 0 {
+						<div class="stat-card stat-card--contradiction">
+							<div class="stat-card-badge stat-card-badge--crit">⊘ VIOLATED</div>
+							<div class="stat-big-number" style="color:var(--crimson)">{ fmt.Sprintf("%d", d.TotalReverterPresent) }</div>
+							<div class="stat-label">Human said revert — capability still running in codebase</div>
+						</div>
+					}
+				</div>
+			}
 		} else {
-			<p style="color:var(--fg2);margin-bottom:16px">No scan data yet. Install the GitHub App on a repository and open a pull request to get started.</p>
+			<p style="color:var(--text-secondary);margin-bottom:16px">No scan data yet. Install the GitHub App on a repository and open a pull request to get started.</p>
 			if d.AppInstallURL != "" {
 				<a href={ templ.SafeURL(d.AppInstallURL) }
 					target="_blank" rel="noopener"
-					class="btn btn-primary"
+					class="btn"
 					style="font-size:13px;padding:6px 16px;margin-bottom:32px;display:inline-block">
 					Install GitHub App →
 				</a>
@@ -131,27 +190,33 @@ templ Dashboard(d DashboardData) {
 		}
 
 		if d.Stats != nil && len(d.Stats.ByDeveloper) > 0 {
-			if d.SoloMode {
-				<div class="section-label">Your Review History</div>
-			} else {
-				<div class="section-label">Developer Override Rates</div>
-			}
-			<div class="table-wrap">
-				<table>
+			<div class="section-header">
+				<div class="section-label">
+					if d.SoloMode {
+						Your Review History
+					} else {
+						Developer Override Rates
+					}
+				</div>
+			</div>
+			<div class="override-table-wrap">
+				<table class="override-table">
 					<thead>
 						<tr>
 							<th>Developer</th>
 							<th>Confirms</th>
 							<th>Reverts</th>
+							<th>Override Rate</th>
 							<th>Status</th>
 						</tr>
 					</thead>
 					<tbody>
 						for login, ds := range d.Stats.ByDeveloper {
-							<tr>
-								<td>{ "@" + login }</td>
+							<tr class={ devRowClass(overrideStatus(ds.ConfirmCount, ds.RevertCount)) }>
+								<td><span class="dev-name">{ "@" + login }</span></td>
 								<td>{ fmt.Sprintf("%d", ds.ConfirmCount) }</td>
 								<td>{ fmt.Sprintf("%d", ds.RevertCount) }</td>
+								<td><span class={ devRateClass(overrideStatus(ds.ConfirmCount, ds.RevertCount)) }>{ devRate(ds.ConfirmCount, ds.RevertCount) }</span></td>
 								<td>@overrideStatusBadge(overrideStatus(ds.ConfirmCount, ds.RevertCount))</td>
 							</tr>
 						}
@@ -171,6 +236,7 @@ templ Dashboard(d DashboardData) {
 							<th>Capabilities</th>
 							<th>Confirms</th>
 							<th>Reverts</th>
+							<th>Governance</th>
 							<th></th>
 						</tr>
 					</thead>
@@ -183,9 +249,41 @@ templ Dashboard(d DashboardData) {
 									</a>
 								</td>
 								<td>{ fmt.Sprintf("%d", row.TotalScans) }</td>
-								<td>{ fmt.Sprintf("%d", row.TotalCaps) }</td>
-								<td>{ fmt.Sprintf("%d", row.ConfirmCount) }</td>
-								<td>{ fmt.Sprintf("%d", row.RevertCount) }</td>
+								// D-64 closure: suppress numeric columns when baseline is not complete.
+								// Showing "0" for a mid-baseline repo reads as "clean" — it is not.
+								if row.BaselineStatus == "pending" || row.BaselineStatus == "in_progress" || (row.BaselineStatus == "none" && row.TotalScans == 0) {
+									<td class="td-suppressed" colspan="3">
+										<span class="cbom-pill cbom-pill--status">
+											if row.BaselineStatus == "in_progress" {
+												⟳ Scanning…
+											} else {
+												⟳ Awaiting first scan
+											}
+										</span>
+									</td>
+								} else {
+									<td>{ fmt.Sprintf("%d", row.TotalCaps) }</td>
+									<td>{ fmt.Sprintf("%d", row.ConfirmCount) }</td>
+									<td>{ fmt.Sprintf("%d", row.RevertCount) }</td>
+								}
+								// Governance column: contradiction first, then severity, all with icon+label.
+								<td style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+									if row.ReverterPresentCount > 0 {
+										<span class="cbom-pill cbom-pill--contradiction" title="Human said revert — capability still present in codebase">
+											⊘ { fmt.Sprintf("%d violated", row.ReverterPresentCount) }
+										</span>
+									}
+									if row.UnanalyzedReachCount > 0 {
+										<span class="cbom-pill cbom-pill--severity" title="Egress observed at runtime with no declared capability">
+											⚠ { fmt.Sprintf("%d unanalyzed reach", row.UnanalyzedReachCount) }
+										</span>
+									}
+									if row.UnreviewedMergedCount > 0 {
+										<span class="cbom-pill cbom-pill--severity" title="Capabilities shipped to production without a review decision">
+											⚠ { fmt.Sprintf("%d unreviewed", row.UnreviewedMergedCount) }
+										</span>
+									}
+								</td>
 								<td style="display:flex;gap:12px;align-items:center">
 									<a href={ templ.SafeURL(fmt.Sprintf("/audit/%d", row.RepoID)) } style="font-size:12px">
 										Audit →
@@ -207,11 +305,11 @@ templ Dashboard(d DashboardData) {
 templ overrideStatusBadge(status string) {
 	switch status {
 	case "CRIT_ANOMALY":
-		<span class="override-badge override-crit">CRIT</span>
+		<span class="status-badge status-badge--crit">CRIT</span>
 	case "WARNING":
-		<span class="override-badge override-warn">WARN</span>
+		<span class="status-badge status-badge--warn">WARN</span>
 	default:
-		<span class="override-badge override-normal">NORMAL</span>
+		<span class="status-badge status-badge--normal">NORMAL</span>
 	}
 }
 
@@ -229,7 +327,7 @@ templ scanStatusPill(status storage.ScanStatus) {
 
 // RepoDashboard renders the per-repo drill-down page.
 templ RepoDashboard(login, avatar, repoName string, stats *storage.RepoStats, repoID int64, netpolYAML, iamJSON string) {
-	@Page(repoName+" — Repo", login, avatar) {
+	@Page(repoName+" — Repo", NavData{Login: login, Avatar: avatar, CurrentPage: "dashboard"}) {
 		<div class="page-header" style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px">
 			<div>
 				<h2>{ repoName }</h2>
@@ -443,4 +541,63 @@ func timeAgo(t time.Time) string {
 	default:
 		return fmt.Sprintf("%d days ago", int(since.Hours()/24))
 	}
+}
+
+// findCritDev returns the login of the first developer with CRIT_ANOMALY status.
+func findCritDev(byDev map[string]storage.DeveloperStats) string {
+	for login, ds := range byDev {
+		if overrideStatus(ds.ConfirmCount, ds.RevertCount) == "CRIT_ANOMALY" {
+			return login
+		}
+	}
+	return ""
+}
+
+// pendingCount returns capabilities not yet confirmed or reverted.
+func pendingCount(stats *storage.InstallationStats) int {
+	if stats == nil {
+		return 0
+	}
+	p := stats.TotalCaps - stats.ConfirmCount - stats.RevertCount
+	if p < 0 {
+		return 0
+	}
+	return p
+}
+
+// reviewCoverage returns the percentage of capabilities that have been decided.
+func reviewCoverage(stats *storage.InstallationStats) int {
+	if stats == nil || stats.TotalCaps == 0 {
+		return 0
+	}
+	return (stats.ConfirmCount + stats.RevertCount) * 100 / stats.TotalCaps
+}
+
+// devRate returns the confirm-rate percentage string for a developer.
+func devRate(confirms, reverts int) string {
+	total := confirms + reverts
+	if total == 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%d%%", confirms*100/total)
+}
+
+// devRateClass returns the CSS class for the rate cell.
+func devRateClass(status string) string {
+	switch status {
+	case "CRIT_ANOMALY":
+		return "rate--crit"
+	case "WARNING":
+		return "rate--warn"
+	default:
+		return "rate--normal"
+	}
+}
+
+// devRowClass returns the CSS row class for a developer override row.
+func devRowClass(status string) string {
+	if status == "CRIT_ANOMALY" {
+		return "row--crit"
+	}
+	return ""
 }

@@ -2,7 +2,7 @@ package templates
 
 // Index is the landing page — shown to unauthenticated visitors.
 templ Index() {
-	@Page("Welcome", "", "") {
+	@Page("Welcome", NavData{}) {
 		<div class="landing-hero">
 			<h1>Your AI writes code.<br/><em>TASS makes it accountable.</em></h1>
 			<p>

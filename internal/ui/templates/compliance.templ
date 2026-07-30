@@ -9,13 +9,52 @@ import (
 
 // CompliancePageData bundles everything the compliance report page needs.
 type CompliancePageData struct {
+	Nav      NavData
 	Login    string
 	Avatar   string
 	Report   *compliance.Report
 	RepoName string
+	AllRepos []string // all repos in the installation, for the selector
 	// Active filter values (reflected into download links)
 	Framework string
 	Since     string
+}
+
+// frameworkTab holds display info for one framework filter tab.
+type frameworkTab struct {
+	Key         string
+	Label       string
+	ShortLabel  string
+	Description string
+}
+
+func complianceFrameworkTabs() []frameworkTab {
+	return []frameworkTab{
+		{"all", "All Frameworks", "All", "Show controls across SOC 2, ISO 27001, and NIST 800-53"},
+		{"soc2", "SOC 2 (AICPA TSP 100)", "SOC 2", "AICPA Trust Services Criteria — CC controls for security & availability"},
+		{"iso27001", "ISO/IEC 27001:2022", "ISO 27001", "International standard for information security management (Annex A controls)"},
+		{"nist80053", "NIST SP 800-53 Rev 5", "NIST 800-53", "NIST federal information systems security & privacy controls catalogue"},
+	}
+}
+
+func complianceTabStyle(active bool) string {
+	if active {
+		return "background:var(--card-bg);color:var(--text-primary);font-weight:600;border-bottom:2px solid var(--blue)"
+	}
+	return "background:transparent;color:var(--text-muted);border-bottom:2px solid transparent"
+}
+
+func complianceFrameworkURL(repoName, key, since string) string {
+	var u string
+	if repoName == "" {
+		u = "/compliance/?view=all&framework=" + key
+	} else {
+		u = "/compliance/" + repoName + "?framework=" + key
+	}
+	if since != "" {
+		u += "&since=" + since
+	}
+	return u
 }
 
 func complianceDecisionStyle(decision string) string {
@@ -106,7 +145,12 @@ func complianceFmtTime(t time.Time) string {
 }
 
 func complianceDownloadURL(repoName, framework, since, format string) string {
-	u := "/compliance/" + repoName + "?format=" + format
+	var u string
+	if repoName == "" {
+		u = "/compliance/?view=all&format=" + format
+	} else {
+		u = "/compliance/" + repoName + "?format=" + format
+	}
 	if framework != "" && framework != "all" {
 		u += "&framework=" + framework
 	} else {
@@ -118,19 +162,82 @@ func complianceDownloadURL(repoName, framework, since, format string) string {
 	return u
 }
 
-// CompliancePage renders the /compliance/{repo} HTML report.
+// CompliancePage renders the /compliance/ or /compliance/{repo} HTML report.
 templ CompliancePage(d CompliancePageData) {
-	@Page("Compliance Report — "+d.RepoName, d.Login, d.Avatar) {
-		if d.Report == nil {
-			<div class="page-header">
-				<h2>Compliance Report</h2>
-				<p><a href="/dashboard">← Dashboard</a></p>
-			</div>
-			<p style="color:var(--fg2)">No report data available.</p>
+	if d.Report != nil {
+		if d.RepoName == "" {
+			@Page("Compliance Report — All Repositories", d.Nav) {
+				@complianceBody(d)
+			}
 		} else {
-			@complianceBody(d)
+			@Page("Compliance Report — "+d.RepoName, d.Nav) {
+				@complianceBody(d)
+			}
+		}
+	} else {
+		// No installation found yet — show the repo selector landing page.
+		@Page("Compliance Report", d.Nav) {
+			@complianceSelectorPage(d)
 		}
 	}
+}
+
+// complianceSelectorPage is shown when no repo is selected — lets the user pick one.
+templ complianceSelectorPage(d CompliancePageData) {
+	<div class="page-header">
+		<div>
+			<h2>Compliance Report</h2>
+			<p><a href="/dashboard">← Dashboard</a> · Framework-mapped evidence package</p>
+		</div>
+	</div>
+
+	<div class="docs-section" style="max-width:600px">
+		<div class="section-title">Select a repository</div>
+		<p class="docs-prose">
+			Compliance reports map confirmed capabilities to SOC 2, ISO 27001, and NIST 800-53 controls.
+			Select a repository to generate its evidence package.
+		</p>
+		<div style="display:flex;flex-direction:column;gap:8px;margin-top:16px">
+			<a href="/compliance/?view=all"
+				style="padding:12px 16px;background:var(--card-bg);border:1.5px solid var(--blue);border-radius:8px;font-size:13px;font-weight:600;color:var(--blue);text-decoration:none;display:flex;align-items:center;justify-content:space-between">
+				All Repositories
+				<span style="color:var(--text-muted);font-family:var(--font-body);font-size:12px;font-weight:400">Merged report →</span>
+			</a>
+			if len(d.AllRepos) == 0 {
+				<p style="color:var(--text-muted);font-size:13px;margin:4px 0 0">No individual repositories found yet.</p>
+			} else {
+				for _, repo := range d.AllRepos {
+					<a href={ templ.SafeURL("/compliance/" + repo) }
+						style="padding:12px 16px;background:var(--card-bg);border:0.5px solid var(--card-border);border-radius:8px;font-family:var(--font-mono);font-size:13px;color:var(--blue);text-decoration:none;display:flex;align-items:center;justify-content:space-between">
+						{ repo }
+						<span style="color:var(--text-muted);font-family:var(--font-body);font-size:12px">View report →</span>
+					</a>
+				}
+			}
+		</div>
+	</div>
+
+	<div class="docs-section" style="margin-top:24px">
+		<div class="section-title">Frameworks covered</div>
+		<div class="table-wrap">
+			<table class="data-table">
+				<thead>
+					<tr><th>Framework</th><th>Authority</th><th>Version</th></tr>
+				</thead>
+				<tbody>
+					for _, tab := range complianceFrameworkTabs() {
+						if tab.Key != "all" {
+							<tr>
+								<td style="font-weight:500">{ tab.Label }</td>
+								<td style="color:var(--text-muted);font-size:13px">{ tab.Description }</td>
+								<td style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">See report</td>
+							</tr>
+						}
+					}
+				</tbody>
+			</table>
+		</div>
+	</div>
 }
 
 templ complianceBody(d CompliancePageData) {
@@ -149,15 +256,16 @@ templ complianceBody(d CompliancePageData) {
 	}
 
 	// Header
-	<div class="page-header" style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:24px">
+	<div class="page-header" style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:16px">
 		<div>
 			<h2>Compliance Report</h2>
 			<p>
-				<a href="/dashboard">← Dashboard</a>
 				if d.RepoName != "" {
+					<a href="/compliance/">← All repositories</a>
 					· <span style="font-family:var(--mono);font-size:13px">{ d.RepoName }</span>
+				} else {
+					<span style="color:var(--text-muted);font-size:13px">All Repositories</span>
 				}
-				· { complianceFwLabel(d.Report.Data.Framework, d.Report.Data.FrameworkVersions) }
 			</p>
 			<p style="color:var(--fg2);font-size:12px;margin-top:4px">
 				Generated { complianceFmtTime(d.Report.GenerationTs) }
@@ -165,7 +273,17 @@ templ complianceBody(d CompliancePageData) {
 				· Hash: <span style="font-family:var(--mono)">{ d.Report.ReportHash[:16] }…</span>
 			</p>
 		</div>
-		<div style="display:flex;gap:8px;flex-wrap:wrap">
+		<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start">
+			// Repo selector
+			<select
+				onchange="window.location.href=this.value"
+				style="padding:5px 10px;border:0.5px solid var(--card-border);border-radius:6px;background:var(--card-bg);color:var(--text-primary);font-size:13px;font-family:var(--font-body);cursor:pointer"
+			>
+				<option value="/compliance/?view=all" selected?={ d.RepoName == "" }>All Repositories</option>
+				for _, repo := range d.AllRepos {
+					<option value={ "/compliance/" + repo } selected?={ d.RepoName == repo }>{ repo }</option>
+				}
+			</select>
 			<a href={ templ.SafeURL(complianceDownloadURL(d.RepoName, d.Framework, d.Since, "pdf")) }
 				class="btn" style="padding:6px 14px;font-size:13px">PDF ↓</a>
 			<a href={ templ.SafeURL(complianceDownloadURL(d.RepoName, d.Framework, d.Since, "json")) }
@@ -173,6 +291,17 @@ templ complianceBody(d CompliancePageData) {
 			<a href={ templ.SafeURL(complianceDownloadURL(d.RepoName, d.Framework, d.Since, "md")) }
 				class="btn" style="padding:6px 14px;font-size:13px">MD ↓</a>
 		</div>
+	</div>
+
+	// Framework filter tabs
+	<div style="display:flex;border-bottom:0.5px solid var(--card-border);margin-bottom:24px;gap:0;overflow-x:auto">
+		for _, tab := range complianceFrameworkTabs() {
+			<a
+				href={ templ.SafeURL(complianceFrameworkURL(d.RepoName, tab.Key, d.Since)) }
+				title={ tab.Description }
+				style={ "padding:8px 16px;font-size:13px;text-decoration:none;white-space:nowrap;" + complianceTabStyle(d.Framework == tab.Key || (tab.Key == "all" && d.Framework == "")) }
+			>{ tab.ShortLabel }</a>
+		}
 	</div>
 
 	// --- 1. Executive Summary ---

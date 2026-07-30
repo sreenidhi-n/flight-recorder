@@ -10,6 +10,7 @@ type SimulationPageData struct {
 	ScanID     string
 	Capability contracts.Capability
 	FuzzStub   string
+	Nav        NavData
 	Login      string
 	Avatar     string
 }
@@ -17,7 +18,7 @@ type SimulationPageData struct {
 // SimulationPage renders the "Honey-Pot" demo: shows a fuzz stub and streams
 // simulated CI output via HTMX polling to demonstrate the fuzzer breaking the build.
 templ SimulationPage(d SimulationPageData) {
-	@Page("Simulation — "+d.ScanID, d.Login, d.Avatar) {
+	@Page("Simulation — "+d.ScanID, d.Nav) {
 		<div style="margin-bottom: 24px;">
 			<h1 style="font-size: 20px; font-weight: 600;">Fuzz Simulation</h1>
 			<p style="color: var(--fg2); margin-top: 4px; font-size: 14px;">

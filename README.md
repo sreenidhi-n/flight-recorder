@@ -1,4 +1,4 @@
-# TASS — Trusted AI Security Scanner
+# TASS — Capability Governance
 
 > *Machines state facts. Humans state intent.*
 

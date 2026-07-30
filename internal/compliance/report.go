@@ -126,6 +126,82 @@ func NewGenerator(store storage.Store, version string) *Generator {
 	return &Generator{store: store, version: version}
 }
 
+// GenerateForInstallation builds a merged compliance report across all repositories
+// belonging to an installation. Use this for the "All Repositories" view.
+func (g *Generator) GenerateForInstallation(ctx context.Context, installationID int64, framework string, since *time.Time) (*Report, error) {
+	repos, err := g.store.ListRepositoriesByInstallation(ctx, installationID)
+	if err != nil {
+		return nil, fmt.Errorf("compliance: list repos for installation %d: %w", installationID, err)
+	}
+
+	var allScans []storage.ScanResult
+	decisionsByScan := make(map[string][]storage.VerificationDecision)
+
+	for _, repo := range repos {
+		allRepoScans, err := g.store.GetScansByRepo(ctx, repo.ID, 10_000)
+		if err != nil {
+			return nil, fmt.Errorf("compliance: get scans for %s: %w", repo.FullName, err)
+		}
+		// Filter out baseline scans — compliance reports cover PR reviews only (T-14b).
+		var scans []storage.ScanResult
+		for _, s := range allRepoScans {
+			if s.ScanKind == "pr" || s.ScanKind == "" {
+				scans = append(scans, s)
+			}
+		}
+		if since != nil {
+			filtered := scans[:0]
+			for _, s := range scans {
+				if s.ScannedAt.After(*since) {
+					filtered = append(filtered, s)
+				}
+			}
+			scans = filtered
+		}
+		for _, s := range scans {
+			ds, err := g.store.GetDecisionsByScan(ctx, s.ID)
+			if err != nil {
+				return nil, fmt.Errorf("compliance: get decisions for scan %s: %w", s.ID, err)
+			}
+			decisionsByScan[s.ID] = ds
+		}
+		allScans = append(allScans, scans...)
+	}
+
+	chainRows, err := g.store.GetAuditChainRows(ctx, installationID)
+	if err != nil {
+		return nil, fmt.Errorf("compliance: get audit chain: %w", err)
+	}
+	auditRows := make([]audit.ChainRow, len(chainRows))
+	for i, r := range chainRows {
+		auditRows[i] = audit.ChainRow{
+			ID: r.ID, Ts: r.Ts, TenantID: r.TenantID,
+			ActorGHID: r.ActorGHID, ActorLogin: r.ActorLogin,
+			Repo: r.Repo, Action: r.Action, TargetID: r.TargetID,
+			BeforeJSON: r.BeforeJSON, AfterJSON: r.AfterJSON,
+			IP: r.IP, UserAgent: r.UserAgent,
+			PrevHash: r.PrevHash, Hash: r.Hash,
+		}
+	}
+	chainResult := audit.VerifyChain(auditRows)
+
+	data := buildReportData("All Repositories", framework, since, allScans, decisionsByScan, chainResult)
+	hash, err := hashReportData(&data)
+	if err != nil {
+		return nil, fmt.Errorf("compliance: compute report hash: %w", err)
+	}
+	report := &Report{
+		ReportHash:   hash,
+		GenerationTs: time.Now().UTC(),
+		TassVersion:  g.version,
+		Data:         data,
+	}
+	if !chainResult.OK {
+		return report, fmt.Errorf("%w: broken at event %s", ErrChainBroken, chainResult.BrokenAtID)
+	}
+	return report, nil
+}
+
 // Generate builds the full compliance report for the given repo.
 //
 // framework must be one of: "soc2", "iso27001", "nist80053", "all".
@@ -143,9 +219,16 @@ func (g *Generator) Generate(ctx context.Context, repoFullName, framework string
 	}
 
 	// Fetch all scans (high limit — compliance generation is a rare operation).
-	scans, err := g.store.GetScansByRepo(ctx, repo.ID, 10_000)
+	allScans, err := g.store.GetScansByRepo(ctx, repo.ID, 10_000)
 	if err != nil {
 		return nil, fmt.Errorf("compliance: get scans: %w", err)
+	}
+	// Filter out baseline scans — compliance reports cover PR reviews only (T-14b).
+	var scans []storage.ScanResult
+	for _, s := range allScans {
+		if s.ScanKind == "pr" || s.ScanKind == "" {
+			scans = append(scans, s)
+		}
 	}
 	if since != nil {
 		filtered := scans[:0]

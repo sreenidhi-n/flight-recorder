@@ -9,16 +9,19 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	gh "github.com/tass-security/tass/internal/github"
 	"github.com/tass-security/tass/internal/storage"
+	"github.com/tass-security/tass/pkg/contracts"
 )
 
 // --- minimal in-memory store for handler + verifier tests ---
 
 type memStore struct {
+	mu            sync.RWMutex
 	installations map[int64]storage.Installation
 	repositories  map[int64]storage.Repository
 	scans         map[string]storage.ScanResult
@@ -35,10 +38,14 @@ func newMemStore() *memStore {
 }
 
 func (m *memStore) UpsertInstallation(_ context.Context, inst storage.Installation) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.installations[inst.ID] = inst
 	return nil
 }
 func (m *memStore) GetInstallation(_ context.Context, id int64) (*storage.Installation, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if i, ok := m.installations[id]; ok {
 		return &i, nil
 	}
@@ -48,16 +55,22 @@ func (m *memStore) GetInstallationByLogin(_ context.Context, _ string) (*storage
 	return nil, nil
 }
 func (m *memStore) UpsertRepository(_ context.Context, repo storage.Repository) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.repositories[repo.ID] = repo
 	return nil
 }
 func (m *memStore) GetRepository(_ context.Context, id int64) (*storage.Repository, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if r, ok := m.repositories[id]; ok {
 		return &r, nil
 	}
 	return nil, nil
 }
 func (m *memStore) FindRepoByName(_ context.Context, name string) (*storage.Repository, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	for _, r := range m.repositories {
 		if r.FullName == name {
 			return &r, nil
@@ -66,6 +79,8 @@ func (m *memStore) FindRepoByName(_ context.Context, name string) (*storage.Repo
 	return nil, nil
 }
 func (m *memStore) GetRepositoryByFullName(_ context.Context, instID int64, name string) (*storage.Repository, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	for _, r := range m.repositories {
 		if r.InstallationID == instID && r.FullName == name {
 			return &r, nil
@@ -74,6 +89,8 @@ func (m *memStore) GetRepositoryByFullName(_ context.Context, instID int64, name
 	return nil, nil
 }
 func (m *memStore) ListRepositoriesByInstallation(_ context.Context, instID int64) ([]storage.Repository, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	var out []storage.Repository
 	for _, r := range m.repositories {
 		if r.InstallationID == instID {
@@ -83,6 +100,8 @@ func (m *memStore) ListRepositoriesByInstallation(_ context.Context, instID int6
 	return out, nil
 }
 func (m *memStore) UpdateManifestSHA(_ context.Context, id int64, sha string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if r, ok := m.repositories[id]; ok {
 		r.ManifestSHA = sha
 		m.repositories[id] = r
@@ -90,16 +109,22 @@ func (m *memStore) UpdateManifestSHA(_ context.Context, id int64, sha string) er
 	return nil
 }
 func (m *memStore) SaveScan(_ context.Context, scan storage.ScanResult) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.scans[scan.ID] = scan
 	return nil
 }
 func (m *memStore) GetScan(_ context.Context, id string) (*storage.ScanResult, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if s, ok := m.scans[id]; ok {
 		return &s, nil
 	}
 	return nil, nil
 }
 func (m *memStore) GetScansByRepo(_ context.Context, repoID int64, limit int) ([]storage.ScanResult, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	var out []storage.ScanResult
 	for _, s := range m.scans {
 		if s.RepoID == repoID {
@@ -112,6 +137,8 @@ func (m *memStore) GetScansByRepo(_ context.Context, repoID int64, limit int) ([
 	return out, nil
 }
 func (m *memStore) UpdateScanStatus(_ context.Context, id string, status storage.ScanStatus) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if s, ok := m.scans[id]; ok {
 		s.Status = status
 		m.scans[id] = s
@@ -119,10 +146,14 @@ func (m *memStore) UpdateScanStatus(_ context.Context, id string, status storage
 	return nil
 }
 func (m *memStore) SaveDecision(_ context.Context, d storage.VerificationDecision) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.decisions[d.ScanID] = append(m.decisions[d.ScanID], d)
 	return nil
 }
 func (m *memStore) GetDecisionsByScan(_ context.Context, scanID string) ([]storage.VerificationDecision, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.decisions[scanID], nil
 }
 func (m *memStore) GetStats(_ context.Context, _ int64) (*storage.RepoStats, error) { return nil, nil }
@@ -159,6 +190,8 @@ func (m *memStore) ListRepoNamesForInstallation(_ context.Context, _ int64) ([]s
 	return nil, nil
 }
 func (m *memStore) SetInstallationMeta(_ context.Context, id int64, soloMode bool, installedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if i, ok := m.installations[id]; ok {
 		i.InstalledAt = installedAt
 		m.installations[id] = i
@@ -180,6 +213,15 @@ func (m *memStore) GetManifestVersion(_ context.Context, _ int64) (int, string, 
 func (m *memStore) GetDecisionHistory(_ context.Context, _ int64, _, _, _ string, _ int, _ time.Time, _ string) ([]storage.CapabilityDecisionRow, bool, error) {
 	return nil, false, nil
 }
+func (m *memStore) GetReviewCoverageForInstallation(_ context.Context, _ int64) (int, int, error) {
+	return 0, 0, nil
+}
+func (m *memStore) GetRubberStampRiskForInstallation(_ context.Context, _ int64) (float64, error) {
+	return 0, nil
+}
+func (m *memStore) GetDecisionHistoryForInstallation(_ context.Context, _ int64, _, _, _ string, _ int, _ time.Time, _ string) ([]storage.CapabilityDecisionRow, bool, error) {
+	return nil, false, nil
+}
 func (m *memStore) SetFirstScanAt(_ context.Context, _ int64, _ time.Time) error { return nil }
 func (m *memStore) SetColdStartNudgeSentAt(_ context.Context, _ int64, _ time.Time) error {
 	return nil
@@ -187,6 +229,144 @@ func (m *memStore) SetColdStartNudgeSentAt(_ context.Context, _ int64, _ time.Ti
 func (m *memStore) GetOnboardingState(_ context.Context, _ int64) (storage.OnboardingState, error) {
 	return storage.OnboardingState{}, nil
 }
+func (m *memStore) CountPendingScans(_ context.Context, _ int64) int { return 0 }
+func (m *memStore) GetBaseCapCache(_ context.Context, _ int64, _, _, _ string) ([]string, bool) {
+	return nil, false
+}
+func (m *memStore) PutBaseCapCache(_ context.Context, _ int64, _, _, _ string, _ []string) error {
+	return nil
+}
+func (m *memStore) PruneBaseCapCache(_ context.Context, _ time.Duration) error { return nil }
+func (m *memStore) GetCapabilityByID(_ context.Context, _ string, _ string) (*contracts.Capability, error) {
+	return nil, nil
+}
+func (m *memStore) PopulateCRS(_ context.Context, _ int64, _ string, _ []contracts.Capability, _ string) error {
+	return nil
+}
+func (m *memStore) GetCRSByCaps(_ context.Context, _ int64, _ []string) (map[string]storage.CRSRow, error) {
+	return nil, nil
+}
+func (m *memStore) GetRevertedPresentCaps(_ context.Context, _ int64) ([]storage.CRSRow, error) {
+	return nil, nil
+}
+func (m *memStore) GetUnreviewed(_ context.Context, _ int64) (*storage.UnreviewedAggregate, error) {
+	return &storage.UnreviewedAggregate{}, nil
+}
+func (m *memStore) UpdateScanMerged(_ context.Context, _ int64, _ int) error { return nil }
+func (m *memStore) GetKnownCapIDs(_ context.Context, _ int64) (map[string]struct{}, error) {
+	return map[string]struct{}{}, nil
+}
+func (m *memStore) CRSSeedingNeeded(_ context.Context, _ int64) (bool, bool, error) {
+	return false, false, nil
+}
+func (m *memStore) SeedCRSInit(_ context.Context, _ int64, _ []storage.CRSSeedEntry, _ time.Time) error {
+	return nil
+}
+func (m *memStore) UpsertCapabilityMetadata(_ context.Context, _ int64, _ []contracts.Capability, _ string, _ string) error {
+	return nil
+}
+func (m *memStore) GetCapabilityMetadata(_ context.Context, _ int64, _ []string) (map[string]storage.CapabilityMeta, error) {
+	return map[string]storage.CapabilityMeta{}, nil
+}
+func (m *memStore) GetMergedDecisionsByRepo(_ context.Context, _ int64) (map[string]storage.VerificationDecision, error) {
+	return map[string]storage.VerificationDecision{}, nil
+}
+func (m *memStore) SaveCoverageGaps(_ context.Context, _ string, _ []contracts.CoverageGap) error {
+	return nil
+}
+func (m *memStore) GetCoverageGapsByLatestMergedScan(_ context.Context, _ int64) ([]contracts.CoverageGap, error) {
+	return []contracts.CoverageGap{}, nil
+}
+func (m *memStore) GetBaselineCoverageGaps(_ context.Context, _ int64) ([]contracts.CoverageGap, error) {
+	return []contracts.CoverageGap{}, nil
+}
+func (m *memStore) SaveScanCapabilityIDs(_ context.Context, _ string, _ []contracts.Capability) error {
+	return nil
+}
+func (m *memStore) GetUnreviewedMergedCapIDs(_ context.Context, _ int64) ([]string, error) {
+	return nil, nil
+}
+func (m *memStore) GetRepoFirstScan(_ context.Context, _ int64) (*time.Time, error) {
+	return nil, nil
+}
+func (m *memStore) SaveBaselineScan(_ context.Context, _ storage.ScanResult) error { return nil }
+
+// T-9 reconciliation stubs
+func (m *memStore) SaveReconciliationRun(_ context.Context, _ storage.ReconciliationRun) error {
+	return nil
+}
+func (m *memStore) SaveReconciliationFindings(_ context.Context, _ []storage.ReconciliationFinding) error {
+	return nil
+}
+func (m *memStore) GetLatestReconciliationRun(_ context.Context, _ int64) (*storage.ReconciliationRun, error) {
+	return nil, nil
+}
+func (m *memStore) GetReconciliationFindings(_ context.Context, _ string) ([]storage.ReconciliationFinding, error) {
+	return nil, nil
+}
+func (m *memStore) UpsertUnanalyzedEndpointState(_ context.Context, _ storage.UnanalyzedEndpointState) error {
+	return nil
+}
+func (m *memStore) GetUnanalyzedEndpointState(_ context.Context, _ int64, _ string, _ int) (*storage.UnanalyzedEndpointState, error) {
+	return nil, nil
+}
+func (m *memStore) UpdateUnanalyzedEndpointDisposedAnchor(_ context.Context, _ string, _ string, _ int) error {
+	return nil
+}
+func (m *memStore) AppendUnanalyzedDisposition(_ context.Context, _ storage.UnanalyzedDisposition) error {
+	return nil
+}
+func (m *memStore) GetLatestUnanalyzedDisposition(_ context.Context, _ string) (*storage.UnanalyzedDisposition, error) {
+	return nil, nil
+}
+func (m *memStore) GetUnanalyzedDispositions(_ context.Context, _ string) ([]storage.UnanalyzedDisposition, error) {
+	return nil, nil
+}
+func (m *memStore) GetCapabilityLocations(_ context.Context, _ int64) ([]storage.CapabilityLocation, error) {
+	return nil, nil
+}
+func (m *memStore) SaveIngestRun(_ context.Context, _ storage.IngestRun) error { return nil }
+func (m *memStore) SaveExternalFindings(_ context.Context, _ []storage.ExternalFinding) error {
+	return nil
+}
+func (m *memStore) GetExternalFindings(_ context.Context, _ string) ([]storage.ExternalFinding, error) {
+	return nil, nil
+}
+func (m *memStore) AppendExternalFindingDisposition(_ context.Context, _ storage.ExternalFindingDisposition) error {
+	return nil
+}
+func (m *memStore) GetLatestExternalFindingDisposition(_ context.Context, _ string) (*storage.ExternalFindingDisposition, error) {
+	return nil, nil
+}
+
+// T-14b stubs
+func (m *memStore) ResetBaseline(_ context.Context, _ int64) error          { return nil }
+func (m *memStore) ClaimBaseline(_ context.Context, _ string) (bool, error) { return true, nil }
+func (m *memStore) BumpBaselineProgress(_ context.Context, _ string) (bool, error) {
+	return true, nil
+}
+func (m *memStore) SweepStaleBaselines(_ context.Context, _ time.Duration) ([]int64, error) {
+	return nil, nil
+}
+func (m *memStore) GetBaselineStatus(_ context.Context, _ int64) (string, error) {
+	return "complete", nil
+}
+func (m *memStore) GetBaselineStatusByInstallation(_ context.Context, _ int64) (map[int64]string, error) {
+	return map[int64]string{}, nil
+}
+func (m *memStore) GetUnreviewedMergedCountByInstallation(_ context.Context, _ int64) (map[int64]int, error) {
+	return map[int64]int{}, nil
+}
+func (m *memStore) GetUnanalyzedReachCountByInstallation(_ context.Context, _ int64) (map[int64]int, error) {
+	return map[int64]int{}, nil
+}
+func (m *memStore) FinalizeBaseline(_ context.Context, _ string, _ []string, _ []contracts.CoverageGap) error {
+	return nil
+}
+func (m *memStore) MarkEvidenceLapsed(_ context.Context, _ int64, _ string, _ time.Time) error {
+	return nil
+}
+
 func (m *memStore) Close() error { return nil }
 
 // --- helpers ---
@@ -427,7 +607,7 @@ func TestHandler_CheckRunRerequested(t *testing.T) {
 		"action": "rerequested",
 		"check_run": map[string]any{
 			"id":       int64(789),
-			"name":     "TASS: Capability Scanner",
+			"name":     "TASS: Capability Review",
 			"head_sha": "feedcafe",
 			"pull_requests": []map[string]any{
 				{

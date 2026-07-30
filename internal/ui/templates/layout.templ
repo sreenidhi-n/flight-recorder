@@ -1,6 +1,17 @@
 package templates
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
+
+// NavData carries everything the top nav needs.
+type NavData struct {
+	Login        string
+	Avatar       string
+	CurrentPage  string // "dashboard" | "graph" | "pending" | "audit" | "compliance" | "docs" | ""
+	PendingCount int
+}
 
 // userInitials extracts 1-2 uppercase initials from a GitHub login.
 // "sreenidhi" → "S", "john-doe" → "JD".
@@ -19,9 +30,16 @@ func userInitials(login string) string {
 	return init
 }
 
-// Page renders the full HTML shell: topbar, content slot, footer.
+func navLinkClass(current, page string) string {
+	if current == page {
+		return "nav-link nav-link--active"
+	}
+	return "nav-link"
+}
+
+// Page renders the full HTML shell: top nav, content slot, footer.
 // No CSS framework dependency — only HTMX and /static/style.css.
-templ Page(title, login, avatar string) {
+templ Page(title string, nav NavData) {
 	<!DOCTYPE html>
 	<html lang="en">
 		<head>
@@ -32,33 +50,47 @@ templ Page(title, login, avatar string) {
 			<script src="https://unpkg.com/htmx.org@2.0.4" defer></script>
 		</head>
 		<body>
-			<header class="topbar">
-				<a class="topbar-brand" href="/">
-					<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-						<circle cx="11" cy="11" r="8"></circle>
-						<path d="M21 21l-4.35-4.35"></path>
-					</svg>
-					<span>TASS</span>
-				</a>
-				<div class="topbar-right">
-					<a href="/docs">Docs</a>
-					if login != "" {
-						<a href="/dashboard">Dashboard</a>
-						<div class="avatar">{ userInitials(login) }</div>
-						<span>{ "@" + login }</span>
-						<form method="post" action="/auth/logout" style="margin:0;display:inline">
-							<button type="submit" class="btn-logout">Logout</button>
-						</form>
+			<nav class="top-nav">
+				<a class="top-nav-logo" href="/">TASS</a>
+				<div class="top-nav-links">
+					<a href="/graph" class={ navLinkClass(nav.CurrentPage, "graph") }>Graph</a>
+					<a href="/pending" class={ navLinkClass(nav.CurrentPage, "pending") }>
+						Pending
+						if nav.PendingCount > 0 {
+							<span class="nav-pending-badge">{ fmt.Sprintf("%d", nav.PendingCount) }</span>
+						}
+					</a>
+					<a href="/dashboard" class={ navLinkClass(nav.CurrentPage, "dashboard") }>Dashboard</a>
+					<a href="/audit/" class={ navLinkClass(nav.CurrentPage, "audit") }>Audit</a>
+					<a href="/compliance/" class={ navLinkClass(nav.CurrentPage, "compliance") }>Compliance</a>
+					<a href="/docs" class={ navLinkClass(nav.CurrentPage, "docs") }>Docs</a>
+					if nav.Login != "" {
+						<div class="nav-divider"></div>
+						<details class="nav-profile">
+							<summary class="nav-profile-toggle">
+								<span class="nav-avatar">{ userInitials(nav.Login) }</span>
+								<span class="nav-username">{ "@" + nav.Login }</span>
+							</summary>
+							<div class="nav-profile-menu">
+								<a href="/setup" class="nav-profile-item">Test onboarding</a>
+								<a href="/docs" class="nav-profile-item">Docs</a>
+								<div class="nav-profile-sep"></div>
+								<form method="post" action="/auth/logout" style="margin:0">
+									<button type="submit" class="nav-profile-item nav-profile-logout">Log out</button>
+								</form>
+							</div>
+						</details>
 					} else {
-						<a href="/auth/github" class="btn btn-primary" style="padding:6px 20px">Sign in with GitHub</a>
+						<div class="nav-divider"></div>
+						<a href="/auth/github" class="btn btn-primary" style="padding:5px 16px;font-size:13px">Sign in</a>
 					}
 				</div>
-			</header>
+			</nav>
 			<main>
 				{ children... }
 			</main>
 			<footer class="footer-bar">
-				TASS — Trusted AI Security Scanner
+				TASS — Capability Governance
 			</footer>
 		</body>
 	</html>

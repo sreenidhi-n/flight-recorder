@@ -615,7 +615,7 @@ Use the TASS GitHub Action when you want scans to run entirely within your own C
 Create `.github/workflows/tass.yml` in your repo:
 
 ```yaml
-name: TASS Security Scan
+name: TASS Capability Review
 on: [pull_request]
 
 jobs:
@@ -701,4 +701,4 @@ These appear as yellow warning markers directly on the changed lines in the GitH
 
 ---
 
-*TASS — Trusted AI Security Scanner. Machines state facts. Humans state intent.*
+*TASS — Capability Governance. Machines state facts. Humans state intent.*

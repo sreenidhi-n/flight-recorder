@@ -7,7 +7,7 @@ No source code leaves your network.
 
 ```yaml
 # .github/workflows/tass.yml
-name: TASS Security Scan
+name: TASS Capability Review
 on: [pull_request]
 
 jobs:
