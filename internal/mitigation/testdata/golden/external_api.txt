@@ -1,0 +1,42 @@
+#### Suggested Mitigation: AWS IAM Policy — least-privilege external API access
+
+| Field | Value |
+|-------|-------|
+| **Capability** | `boto3.client(s3)` |
+| **ID** | `ast:py:boto3:client` |
+| **Detected at** | `scripts/upload.py:18` |
+| **Contract rule** | `forbidden` |
+| **Reason** | category "external_api" is forbidden by contract |
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TASSMitigationExternalAPIast-py-boto3-client",
+      "Effect": "Allow",
+      "Action": [
+        "execute-api:Invoke"
+      ],
+      "Resource": [
+        "arn:aws:execute-api:<region>:<account-id>:<api-id>/<stage>/<method>/<resource-path>"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "<region>"
+        }
+      }
+    },
+    {
+      "Sid": "TASSMitigationDenyUnapprovedAPIsast-py-boto3-client",
+      "Effect": "Deny",
+      "NotAction": [
+        "execute-api:Invoke"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+> ⚠️ This snippet is a generated starting point. Review and adapt it for your specific infrastructure before applying.

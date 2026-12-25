@@ -4,10 +4,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"path/filepath"
+	"strings"
+
+	"github.com/tass-security/tass/pkg/contracts"
+	"github.com/tass-security/tass/pkg/errs"
 )
 
 // FileInfo holds raw file content and its blob SHA (needed for PUT to update).
@@ -18,8 +24,9 @@ type FileInfo struct {
 
 // PRFile is one entry from GET /repos/{owner}/{repo}/pulls/{pr}/files.
 type PRFile struct {
-	Filename string `json:"filename"`
-	Status   string `json:"status"` // "added", "modified", "removed", "renamed"
+	Filename         string `json:"filename"`
+	Status           string `json:"status"`            // "added", "modified", "removed", "renamed"
+	PreviousFilename string `json:"previous_filename"` // non-empty when Status=="renamed"
 }
 
 // FetchChangedFiles returns the list of files changed in a PR.
@@ -49,7 +56,7 @@ func (a *App) FetchChangedFiles(ctx context.Context, token, owner, repo string, 
 
 // FetchFile fetches a file's content AND its blob SHA from the GitHub API.
 // The SHA is required when committing an update to an existing file.
-// Returns nil, nil if the file does not exist at that ref.
+// Returns (nil, errs.ErrObjectNotFound) if the file does not exist at that ref.
 func (a *App) FetchFile(ctx context.Context, token, owner, repo, path, ref string) (*FileInfo, error) {
 	url := fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s",
 		a.base(), owner, repo, path, ref)
@@ -76,7 +83,7 @@ func (a *App) FetchFile(ctx context.Context, token, owner, repo, path, ref strin
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, nil
+		return nil, errs.ErrObjectNotFound
 	}
 
 	body, _ := io.ReadAll(resp.Body)
@@ -97,7 +104,7 @@ func (a *App) FetchFile(ctx context.Context, token, owner, repo, path, ref strin
 
 // FetchFileContent fetches a single file's raw content from the GitHub API
 // at the given ref (branch name or commit SHA).
-// Returns nil, nil if the file does not exist at that ref.
+// Returns (nil, errs.ErrObjectNotFound) if the file does not exist at that ref.
 func (a *App) FetchFileContent(ctx context.Context, token, owner, repo, path, ref string) ([]byte, error) {
 	url := fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s",
 		a.base(), owner, repo, path, ref)
@@ -123,7 +130,7 @@ func (a *App) FetchFileContent(ctx context.Context, token, owner, repo, path, re
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, nil // file doesn't exist at this ref — caller treats as new/absent
+		return nil, errs.ErrObjectNotFound
 	}
 
 	body, _ := io.ReadAll(resp.Body)
@@ -146,14 +153,19 @@ func (a *App) FetchFileContent(ctx context.Context, token, owner, repo, path, re
 
 // FetchDepFiles fetches all known dependency files from the PR head AND base commits.
 // Returns:
-//   headDeps  — dep file content at head SHA (the PR's version)
-//   baseDeps  — dep file content at base SHA (the target branch's version, nil = new file)
+//   - headDeps  — dep file content at head SHA (the PR's version)
+//   - baseDeps  — dep file content at base SHA (nil value = new file in PR)
+//   - gaps      — files that could not be fetched at head (disclosed, not fatal)
+//
+// Head 404 → coverage gap recorded, file excluded from scan.
+// Base 404 (errs.ErrObjectNotFound) → baseDeps[path] = nil (new file in PR, correct).
+// Any other error → abort with propagated error.
 func (a *App) FetchDepFiles(
 	ctx context.Context,
 	token, owner, repo, headSHA, baseSHA string,
 	changedFiles []PRFile,
 	depFilenames map[string]struct{},
-) (headDeps, baseDeps map[string][]byte, err error) {
+) (headDeps, baseDeps map[string][]byte, gaps []contracts.CoverageGap, err error) {
 	headDeps = make(map[string][]byte)
 	baseDeps = make(map[string][]byte)
 
@@ -166,35 +178,51 @@ func (a *App) FetchDepFiles(
 			continue
 		}
 
-		// Fetch head version
-		headContent, err := a.FetchFileContent(ctx, token, owner, repo, f.Filename, headSHA)
-		if err != nil {
-			return nil, nil, fmt.Errorf("fetch head dep %s: %w", f.Filename, err)
+		// Fetch head version.
+		headContent, headErr := a.FetchFileContent(ctx, token, owner, repo, f.Filename, headSHA)
+		if headErr != nil {
+			if errors.Is(headErr, errs.ErrObjectNotFound) {
+				// Listed as changed but absent at head — disclose as a coverage gap.
+				slog.Debug("fetch dep files: head dep absent, recording coverage gap", "file", f.Filename)
+				gaps = append(gaps, contracts.CoverageGap{
+					Path:   f.Filename,
+					Ref:    headSHA,
+					Reason: "dependency file not found at head SHA",
+					Kind:   contracts.GapNotScanned,
+				})
+				continue
+			}
+			return nil, nil, nil, fmt.Errorf("fetch head dep %s: %w", f.Filename, headErr)
 		}
-		if headContent != nil {
-			headDeps[f.Filename] = headContent
-		}
+		headDeps[f.Filename] = headContent
 
-		// Fetch base version (may be nil if file is new in this PR)
-		baseContent, err := a.FetchFileContent(ctx, token, owner, repo, f.Filename, baseSHA)
-		if err != nil {
-			return nil, nil, fmt.Errorf("fetch base dep %s: %w", f.Filename, err)
+		// Fetch base version (ErrObjectNotFound = new file in PR — correct behavior).
+		baseContent, baseErr := a.FetchFileContent(ctx, token, owner, repo, f.Filename, baseSHA)
+		if baseErr != nil {
+			if errors.Is(baseErr, errs.ErrObjectNotFound) {
+				slog.Debug("fetch dep files: file absent at base (new file in PR)", "file", f.Filename)
+				baseDeps[f.Filename] = nil
+			} else {
+				return nil, nil, nil, fmt.Errorf("fetch base dep %s: %w", f.Filename, baseErr)
+			}
+		} else {
+			baseDeps[f.Filename] = baseContent
 		}
-		baseDeps[f.Filename] = baseContent // nil is valid (new file)
 	}
 
-	return headDeps, baseDeps, nil
+	return headDeps, baseDeps, gaps, nil
 }
 
 // FetchSourceFiles fetches the head content of all changed source files.
 // Only fetches files with extensions in the provided set (e.g. {".go", ".py", ".js"}).
+// Returns files and any coverage gaps (files that could not be fetched at head).
 func (a *App) FetchSourceFiles(
 	ctx context.Context,
 	token, owner, repo, headSHA string,
 	changedFiles []PRFile,
 	sourceExts map[string]struct{},
-) (map[string][]byte, error) {
-	result := make(map[string][]byte)
+) (files map[string][]byte, gaps []contracts.CoverageGap, err error) {
+	files = make(map[string][]byte)
 
 	for _, f := range changedFiles {
 		if f.Status == "removed" {
@@ -205,52 +233,120 @@ func (a *App) FetchSourceFiles(
 			continue
 		}
 
-		content, err := a.FetchFileContent(ctx, token, owner, repo, f.Filename, headSHA)
-		if err != nil {
-			return nil, fmt.Errorf("fetch source file %s: %w", f.Filename, err)
+		content, fetchErr := a.FetchFileContent(ctx, token, owner, repo, f.Filename, headSHA)
+		if fetchErr != nil {
+			if errors.Is(fetchErr, errs.ErrObjectNotFound) {
+				slog.Debug("fetch source files: head source absent, recording coverage gap", "file", f.Filename)
+				gaps = append(gaps, contracts.CoverageGap{
+					Path:   f.Filename,
+					Ref:    headSHA,
+					Reason: "source file not found at head SHA",
+					Kind:   contracts.GapNotScanned,
+				})
+				continue
+			}
+			return nil, nil, fmt.Errorf("fetch source file %s: %w", f.Filename, fetchErr)
 		}
-		if content != nil {
-			result[f.Filename] = content
-		}
+		files[f.Filename] = content
 	}
 
-	return result, nil
+	return files, gaps, nil
 }
 
-// FetchPRCommits returns the commit list for a pull request.
-// Uses GET /repos/{owner}/{repo}/pulls/{n}/commits (paginates up to 250 commits).
-// The result is converted to the lightweight CommitMeta slice used by DetectAI.
-func (a *App) FetchPRCommits(ctx context.Context, token, owner, repo string, prNumber int) ([]CommitMeta, error) {
-	var all []CommitListEntry
-	page := 1
-	for {
-		url := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/commits?per_page=100&page=%d",
-			a.base(), owner, repo, prNumber, page)
-		var batch []CommitListEntry
-		if err := a.apiGet(ctx, token, url, &batch); err != nil {
-			return nil, fmt.Errorf("fetch PR commits page %d: %w", page, err)
+// FetchBaseSourceFiles fetches the base-branch content for each source file
+// that was successfully retrieved at head. Called after FetchSourceFiles.
+//
+// For renamed files (Status=="renamed"), the base is fetched at PreviousFilename
+// and keyed by Filename (new name) in the result map.
+//
+// If a file's extension changes between base and head (e.g. .py→.go), base content
+// is intentionally omitted and a GapNotCompared gap is recorded — the AST ID
+// namespaces differ, so subtraction would silently no-op.
+//
+// Base 404 handling (K-1 / stale-SHA guard):
+//   Status=="added"    + base 404 → expected; nil entry, CACHEABLE as empty set.
+//   Status!="added"    + base 404 → contradiction (GitHub says file existed and
+//                                   changed; SHA-based fetch says it never existed).
+//                                   Records GapNotCompared; NOT cacheable.
+//                                   Caller counts these for the D-25 stale-SHA threshold.
+//
+// Other fetch errors → GapNotCompared; not cached.
+func (a *App) FetchBaseSourceFiles(
+	ctx context.Context,
+	token, owner, repo, baseSHA string,
+	changedFiles []PRFile,
+	headSources map[string][]byte,
+	sourceExts map[string]struct{},
+) (baseSources map[string][]byte, gaps []contracts.CoverageGap) {
+	baseSources = make(map[string][]byte, len(headSources))
+
+	for _, f := range changedFiles {
+		if f.Status == "removed" {
+			continue
 		}
-		all = append(all, batch...)
-		if len(batch) < 100 {
-			break
+		if _, fetched := headSources[f.Filename]; !fetched {
+			continue // head fetch failed — already a GapNotScanned; skip base
 		}
-		page++
-		if page > 3 { // cap at 300 commits — more than enough for any real PR
-			break
+
+		headExt := filepath.Ext(f.Filename)
+		basePath := f.Filename
+		if f.Status == "renamed" && f.PreviousFilename != "" {
+			basePath = f.PreviousFilename
 		}
+		baseExt := filepath.Ext(basePath)
+
+		// Extension change → ID namespaces differ; record as not_compared.
+		if !strings.EqualFold(headExt, baseExt) {
+			gaps = append(gaps, contracts.CoverageGap{
+				Path:   f.Filename,
+				Ref:    baseSHA,
+				Reason: fmt.Sprintf("extension changed (%s→%s): base comparison skipped", baseExt, headExt),
+				Kind:   contracts.GapNotCompared,
+			})
+			baseSources[f.Filename] = nil
+			continue
+		}
+
+		// File is new — no base content; nil entry is authoritative (CACHEABLE).
+		if f.Status == "added" {
+			baseSources[f.Filename] = nil
+			continue
+		}
+
+		content, fetchErr := a.FetchFileContent(ctx, token, owner, repo, basePath, baseSHA)
+		if fetchErr != nil {
+			if errors.Is(fetchErr, errs.ErrObjectNotFound) {
+				// K-1: modified/renamed file absent at base = stale or invalid SHA.
+				// This is a contradiction: GitHub says the file existed before this PR.
+				// Do NOT treat as new file; do NOT cache empty set (state is unknown).
+				// Record GapStaleSHA so the threshold counter distinguishes this from
+				// normal not_compared gaps and can fire the stale-SHA conclusion.
+				slog.Warn("fetch base sources: modified file absent at base (possible stale SHA)",
+					"file", f.Filename, "status", f.Status, "base_path", basePath)
+				gaps = append(gaps, contracts.CoverageGap{
+					Path:   f.Filename,
+					Ref:    baseSHA,
+					Reason: fmt.Sprintf("modified file not found at base SHA (status=%s): possible stale base SHA", f.Status),
+					Kind:   contracts.GapStaleSHA,
+				})
+				baseSources[f.Filename] = nil
+			} else {
+				slog.Warn("fetch base sources: base fetch failed, treating all caps as novel",
+					"file", f.Filename, "err", fetchErr)
+				gaps = append(gaps, contracts.CoverageGap{
+					Path:   f.Filename,
+					Ref:    baseSHA,
+					Reason: fmt.Sprintf("base source fetch error: %v", fetchErr),
+					Kind:   contracts.GapNotCompared,
+				})
+				baseSources[f.Filename] = nil
+			}
+			continue
+		}
+		baseSources[f.Filename] = content
 	}
 
-	metas := make([]CommitMeta, 0, len(all))
-	for _, c := range all {
-		m := CommitMeta{
-			Message: c.Commit.Message,
-		}
-		if c.Author != nil {
-			m.AuthorLogin = c.Author.Login
-		}
-		metas = append(metas, m)
-	}
-	return metas, nil
+	return baseSources, gaps
 }
 
 // apiGet is a helper for authenticated GET requests that decode JSON into dest.

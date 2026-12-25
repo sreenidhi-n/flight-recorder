@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 
 	sitter "github.com/smacker/go-tree-sitter"
@@ -29,6 +31,11 @@ type RuleMeta struct {
 	// capture becomes the {matched_identifier} in the capability ID.
 	// Every rule MUST define this field — rules without it are rejected at load time.
 	SymbolCapture string `yaml:"symbol_capture"`
+	// EndpointCapture is the optional name of a tree-sitter capture whose text
+	// is added to Capability.Endpoints. Used by rules that capture a URL or
+	// hostname literal so downstream classifiers can inspect the target (D-11/T-8).
+	// If empty, Endpoints is not populated by the scanner.
+	EndpointCapture string `yaml:"endpoint_capture"`
 }
 
 // Rule is a compiled, ready-to-execute detection rule.
@@ -54,10 +61,17 @@ type ASTScanner struct {
 	parser *sitter.Parser
 	// rules maps language name → list of compiled rules for that language.
 	rules map[string][]*Rule
+	// RulesHash is a 16-char hex hash of the loaded rule content (J-1/D-26).
+	// Used as part of the base capability cache key so that a rule update
+	// automatically invalidates cached base capability sets. Empty string when
+	// the scanner was constructed directly from a rule map (test code path).
+	RulesHash string
 }
 
 // NewASTScanner creates an ASTScanner with a pre-built rule map.
-// Use NewASTScannerFromDir to load rules from the filesystem.
+// RulesHash is "" — this constructor is used in tests where rules are built
+// programmatically and cache invalidation is not required.
+// Production code uses NewASTScannerFromDir or NewASTScannerFromFS.
 func NewASTScanner(rules map[string][]*Rule) *ASTScanner {
 	return &ASTScanner{
 		parser: sitter.NewParser(),
@@ -140,21 +154,38 @@ func (s *ASTScanner) ScanBytes(content []byte, filename, lang string) ([]contrac
 				}
 			}
 
+			// Extract endpoint URL for rules that declare endpoint_capture (D-11/T-8).
+			var endpoint string
+			if rule.Meta.EndpointCapture != "" {
+				epText := captureText(match.Captures, rule.Meta.EndpointCapture, rule.Query, content)
+				// Strip surrounding double-quotes from the string literal.
+				endpoint = strings.Trim(epText, `"`)
+			}
+
 			if idx, seen := capsByID[baseID]; seen {
 				// BP-1/BP-3: merge additional call-site into the existing capability's
 				// Locations slice rather than creating a new capability with a "#N" suffix.
 				caps[idx].Locations = append(caps[idx].Locations, loc)
+				if endpoint != "" {
+					caps[idx].Endpoints = appendStringUniq(caps[idx].Endpoints, endpoint)
+				}
 			} else {
 				// First occurrence: record and emit a new capability.
 				capsByID[baseID] = len(caps)
+				var endpoints []string
+				if endpoint != "" {
+					endpoints = []string{endpoint}
+				}
 				caps = append(caps, contracts.Capability{
 					ID:          baseID,
 					Name:        fmt.Sprintf("%s (%s)", rule.Meta.Name, symbol),
 					Category:    rule.Meta.Category,
 					Source:      contracts.LayerAST,
 					Location:    loc,
+					Locations:   []contracts.CodeLocation{loc},
 					Confidence:  rule.Meta.Confidence,
 					RawEvidence: rawEvidence,
+					Endpoints:   endpoints,
 				})
 			}
 		}
@@ -171,6 +202,14 @@ func (s *ASTScanner) ScanFile(path, lang string) ([]contracts.Capability, error)
 		return nil, fmt.Errorf("ast.ScanFile: read %q: %w", path, err)
 	}
 	return s.ScanBytes(content, path, lang)
+}
+
+// appendStringUniq appends s to ss only if it is not already present.
+func appendStringUniq(ss []string, s string) []string {
+	if slices.Contains(ss, s) {
+		return ss
+	}
+	return append(ss, s)
 }
 
 // captureText returns the source text of the first capture with the given name.

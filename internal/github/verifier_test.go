@@ -99,8 +99,8 @@ func TestVerifier_SingleConfirm_NotAllDecided(t *testing.T) {
 	if result.AllDecided {
 		t.Error("AllDecided should be false — 2 caps still undecided")
 	}
-	if result.ManifestCommitted {
-		t.Error("manifest should not be committed yet")
+	if result.ManifestSnapshotted {
+		t.Error("manifest should not be snapshotted yet — not all caps decided")
 	}
 }
 

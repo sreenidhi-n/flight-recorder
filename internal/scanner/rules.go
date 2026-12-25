@@ -1,6 +1,8 @@
 package scanner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,21 +24,33 @@ var knownLanguages = map[string]string{
 	"javascript": "javascript",
 }
 
+// LoadRulesResult is the output of LoadRules: the compiled rule map plus a
+// stable hash of the loaded rule content for use as a cache key (J-1/D-26).
+type LoadRulesResult struct {
+	Rules     map[string][]*Rule
+	RulesHash string // 16-char hex — sha256 of sorted (lang+name+scm+meta) content
+}
+
 // LoadRules walks rulesDir, loads every .scm file that has a .meta.yaml sidecar,
 // compiles each query against the appropriate grammar, and returns a map of
-// language → compiled rules.
+// language → compiled rules plus a stable content hash.
 //
 // Rules without a .meta.yaml sidecar are skipped with a warning.
 // Rules with an empty or missing symbol_capture field are skipped with an error log.
 // Unknown language directories are skipped silently.
-func LoadRules(rulesDir string) (map[string][]*Rule, error) {
+func LoadRules(rulesDir string) (LoadRulesResult, error) {
 	result := make(map[string][]*Rule)
+	h := sha256.New()
 
 	entries, err := os.ReadDir(rulesDir)
 	if err != nil {
-		return nil, fmt.Errorf("rules.LoadRules: read dir %q: %w", rulesDir, err)
+		return LoadRulesResult{}, fmt.Errorf("rules.LoadRules: read dir %q: %w", rulesDir, err)
 	}
 
+	// os.ReadDir returns entries in directory order (alphabetical on most OSes).
+	// We write the directory name into the hash before each language block so
+	// that adding a new language directory changes the hash even if rule content
+	// is unchanged.
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -54,21 +68,26 @@ func LoadRules(rulesDir string) (map[string][]*Rule, error) {
 			continue
 		}
 
+		fmt.Fprintf(h, "lang:%s\n", lang)
 		langDir := filepath.Join(rulesDir, entry.Name())
-		rules, err := loadLangRules(langDir, lang, grammar)
+		rules, err := loadLangRules(langDir, lang, grammar, h)
 		if err != nil {
-			return nil, fmt.Errorf("rules.LoadRules: language %q: %w", lang, err)
+			return LoadRulesResult{}, fmt.Errorf("rules.LoadRules: language %q: %w", lang, err)
 		}
 		if len(rules) > 0 {
 			result[lang] = append(result[lang], rules...)
 		}
 	}
 
-	return result, nil
+	return LoadRulesResult{
+		Rules:     result,
+		RulesHash: hex.EncodeToString(h.Sum(nil))[:16],
+	}, nil
 }
 
 // loadLangRules loads all rules from a single language directory.
-func loadLangRules(dir, lang string, grammar *sitter.Language) ([]*Rule, error) {
+// h receives the rule file contents for hash accumulation (J-1/D-26).
+func loadLangRules(dir, lang string, grammar *sitter.Language, h io.Writer) ([]*Rule, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("read dir %q: %w", dir, err)
@@ -123,6 +142,11 @@ func loadLangRules(dir, lang string, grammar *sitter.Language) ([]*Rule, error) 
 			return nil, fmt.Errorf("compile query %q: %w", scmPath, err)
 		}
 
+		// Feed name + content into the hash while we have them in memory.
+		fmt.Fprintf(h, "rule:%s\n", ruleName)
+		h.Write(queryBytes)
+		h.Write(metaBytes)
+
 		rules = append(rules, &Rule{
 			Query:    query,
 			Meta:     meta,
@@ -140,31 +164,36 @@ func loadLangRules(dir, lang string, grammar *sitter.Language) ([]*Rule, error) 
 // NewASTScannerFromDir constructs an ASTScanner by loading all rules from rulesDir.
 // This is the production constructor used by the CLI and webhook handler.
 func NewASTScannerFromDir(rulesDir string) (*ASTScanner, error) {
-	rules, err := LoadRules(rulesDir)
+	res, err := LoadRules(rulesDir)
 	if err != nil {
 		return nil, fmt.Errorf("scanner.NewASTScannerFromDir: %w", err)
 	}
-	return NewASTScanner(rules), nil
+	sc := NewASTScanner(res.Rules)
+	sc.RulesHash = res.RulesHash
+	return sc, nil
 }
 
 // NewASTScannerFromFS constructs an ASTScanner from an fs.FS (e.g. an embed.FS).
 // The FS must have language subdirectories ("go/", "python/", "javascript/")
 // at its root, each containing .scm + .meta.yaml rule pairs.
 func NewASTScannerFromFS(fsys fs.FS) (*ASTScanner, error) {
-	rules, err := loadRulesFromFS(fsys)
+	res, err := loadRulesFromFS(fsys)
 	if err != nil {
 		return nil, fmt.Errorf("scanner.NewASTScannerFromFS: %w", err)
 	}
-	return NewASTScanner(rules), nil
+	sc := NewASTScanner(res.Rules)
+	sc.RulesHash = res.RulesHash
+	return sc, nil
 }
 
 // loadRulesFromFS is the fs.FS equivalent of LoadRules.
-func loadRulesFromFS(fsys fs.FS) (map[string][]*Rule, error) {
+func loadRulesFromFS(fsys fs.FS) (LoadRulesResult, error) {
 	result := make(map[string][]*Rule)
+	h := sha256.New()
 
 	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
-		return nil, fmt.Errorf("loadRulesFromFS: read root: %w", err)
+		return LoadRulesResult{}, fmt.Errorf("loadRulesFromFS: read root: %w", err)
 	}
 
 	for _, entry := range entries {
@@ -181,23 +210,28 @@ func loadRulesFromFS(fsys fs.FS) (map[string][]*Rule, error) {
 			continue
 		}
 
+		fmt.Fprintf(h, "lang:%s\n", lang)
 		langFS, err := fs.Sub(fsys, entry.Name())
 		if err != nil {
-			return nil, fmt.Errorf("loadRulesFromFS: sub-FS %q: %w", entry.Name(), err)
+			return LoadRulesResult{}, fmt.Errorf("loadRulesFromFS: sub-FS %q: %w", entry.Name(), err)
 		}
-		rules, err := loadLangRulesFromFS(langFS, lang, grammar)
+		rules, err := loadLangRulesFromFS(langFS, lang, grammar, h)
 		if err != nil {
-			return nil, fmt.Errorf("loadRulesFromFS: language %q: %w", lang, err)
+			return LoadRulesResult{}, fmt.Errorf("loadRulesFromFS: language %q: %w", lang, err)
 		}
 		if len(rules) > 0 {
 			result[lang] = append(result[lang], rules...)
 		}
 	}
-	return result, nil
+	return LoadRulesResult{
+		Rules:     result,
+		RulesHash: hex.EncodeToString(h.Sum(nil))[:16],
+	}, nil
 }
 
 // loadLangRulesFromFS is the fs.FS equivalent of loadLangRules.
-func loadLangRulesFromFS(langFS fs.FS, lang string, grammar *sitter.Language) ([]*Rule, error) {
+// h receives rule file contents for hash accumulation (J-1/D-26).
+func loadLangRulesFromFS(langFS fs.FS, lang string, grammar *sitter.Language, h io.Writer) ([]*Rule, error) {
 	entries, err := fs.ReadDir(langFS, ".")
 	if err != nil {
 		return nil, fmt.Errorf("read lang dir: %w", err)
@@ -233,6 +267,11 @@ func loadLangRulesFromFS(langFS fs.FS, lang string, grammar *sitter.Language) ([
 		if err != nil {
 			return nil, fmt.Errorf("compile query %q: %w", ruleName, err)
 		}
+
+		fmt.Fprintf(h, "rule:%s\n", ruleName)
+		h.Write(queryBytes)
+		h.Write(metaBytes)
+
 		rules = append(rules, &Rule{Query: query, Meta: meta, Language: lang, Name: ruleName})
 		slog.Debug("rules: loaded (embedded)", "lang", lang, "rule", ruleName)
 	}

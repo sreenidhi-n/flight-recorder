@@ -4,3 +4,7 @@ confidence: 0.95
 # cap_id prefix — final ID: ast:go:llm:http:{method}
 cap_id: "llm:http"
 symbol_capture: "method"
+# endpoint_capture names the tree-sitter capture whose text is added to
+# Capability.Endpoints. ClassifyLLMCaps uses this to decide whether the
+# call targets an LLM provider (D-11 / T-8).
+endpoint_capture: "url"

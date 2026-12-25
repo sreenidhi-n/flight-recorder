@@ -1,0 +1,37 @@
+#### Suggested Mitigation: Kubernetes securityContext — drop ALL Linux capabilities
+
+| Field | Value |
+|-------|-------|
+| **Capability** | `exec.Command` |
+| **ID** | `ast:go:os/exec:Command` |
+| **Detected at** | `cmd/runner.go:77` |
+| **Contract rule** | `forbidden` |
+| **Reason** | category "privilege_pattern" is forbidden |
+
+```yaml
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    fsGroup: 10000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: <container-name>
+      # Tass mitigation: privilege pattern "exec.Command" detected at cmd/runner.go:77.
+      # Drop ALL Linux capabilities; grant back only what the application requires.
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 10000
+        capabilities:
+          drop:
+            - ALL
+          # Uncomment and list ONLY the capabilities your application requires:
+          # add:
+          #   - NET_BIND_SERVICE  # needed if binding to ports < 1024
+          #   - CHOWN             # needed if the process changes file ownership
+```
+
+> ⚠️ This snippet is a generated starting point. Review and adapt it for your specific infrastructure before applying.

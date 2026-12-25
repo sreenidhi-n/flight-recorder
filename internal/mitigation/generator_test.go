@@ -9,6 +9,15 @@ import (
 	"github.com/tass-security/tass/pkg/contracts"
 )
 
+func makeCap(cat contracts.CapCategory, name, id, file string, line int) contracts.Capability {
+	return contracts.Capability{
+		ID:       id,
+		Name:     name,
+		Category: cat,
+		Location: contracts.CodeLocation{File: file, Line: line},
+	}
+}
+
 // --- helpers ---
 
 func makeViolation(cat contracts.CapCategory, rule contract.ViolationRule, name, id, file string, line int, reason string) contract.Violation {
@@ -443,5 +452,62 @@ func TestGenerateMitigation_AllCategories_NonEmpty(t *testing.T) {
 		if strings.TrimSpace(out) == "" {
 			t.Errorf("category %q produced empty output", cat)
 		}
+	}
+}
+
+// ─── Cap-path (T-10) ─────────────────────────────────────────────────────────
+
+func TestGenerateMitigationFromCap_Deterministic(t *testing.T) {
+	cap := makeCap(contracts.CatNetworkAccess,
+		"HTTP client", "ast:go:net/http:Client.Do", "internal/client/api.go", 42)
+	out1 := mitigation.GenerateMitigationFromCap(cap)
+	out2 := mitigation.GenerateMitigationFromCap(cap)
+	if out1 != out2 {
+		t.Error("GenerateMitigationFromCap must be deterministic: two calls produced different output")
+	}
+}
+
+// TestGenerateMitigationFromCap_CrossSurface_SnippetIdentical verifies that the
+// Snippet field in GenerateMitigationDataFromCap appears verbatim inside the
+// Markdown returned by GenerateMitigationFromCap (cross-surface guarantee — AAA-2/BBB-2).
+func TestGenerateMitigationFromCap_CrossSurface_SnippetIdentical(t *testing.T) {
+	categories := []contracts.CapCategory{
+		contracts.CatNetworkAccess,
+		contracts.CatExternalAPI,
+		contracts.CatDatabaseOp,
+		contracts.CatFileSystem,
+		contracts.CatPrivilege,
+	}
+	for _, cat := range categories {
+		cap := makeCap(cat, "test", "test:id:"+string(cat), "src/x.go", 1)
+		md := mitigation.GenerateMitigationFromCap(cap)
+		data := mitigation.GenerateMitigationDataFromCap(cap)
+		if data.Snippet == "" {
+			t.Errorf("category %q: Snippet is empty", cat)
+			continue
+		}
+		if !strings.Contains(md, data.Snippet) {
+			t.Errorf("category %q: Snippet not found verbatim in Markdown output", cat)
+		}
+	}
+}
+
+func TestGenerateMitigationFromCap_NoContractRuleRow(t *testing.T) {
+	cap := makeCap(contracts.CatNetworkAccess,
+		"HTTP client", "ast:go:net/http:Client.Do", "internal/client/api.go", 42)
+	out := mitigation.GenerateMitigationFromCap(cap)
+	if strings.Contains(out, "Contract rule") {
+		t.Error("cap-path output should not contain 'Contract rule' row (no violation context)")
+	}
+}
+
+func TestMarkdownFromData_RoundTrip(t *testing.T) {
+	v := makeViolation(contracts.CatNetworkAccess, contract.RuleForbidden,
+		"HTTP client", "ast:go:net/http:Client.Do", "pkg/api.go", 20, "forbidden")
+	directMD := mitigation.GenerateMitigation(v)
+	data := mitigation.GenerateMitigationData(v)
+	roundTripMD := mitigation.MarkdownFromData(data)
+	if directMD != roundTripMD {
+		t.Errorf("MarkdownFromData round-trip differs from GenerateMitigation\ngot:\n%s\nwant:\n%s", roundTripMD, directMD)
 	}
 }

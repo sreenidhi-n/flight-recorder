@@ -78,6 +78,51 @@
         "minimum": 0,
         "description": "Maximum count of novel capabilities in this category per scan."
       }
+    },
+    "enforcement": {
+      "type": "object",
+      "description": "Merge-blocking policy. contract_violation is always active and cannot be configured here.",
+      "additionalProperties": false,
+      "properties": {
+        "block_on": {
+          "type": "array",
+          "description": "Opt-in conditions that block PR merge. novel_capability gates any PR with unreviewed capabilities. contract_violation is always enforced regardless of this list and must not appear here.",
+          "items": {
+            "type": "string",
+            "enum": ["novel_capability"]
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "llm_egress": {
+      "type": "array",
+      "description": "Hostname glob patterns or URL prefixes for LLM provider endpoints beyond the built-in defaults (OpenAI, Anthropic, etc.). Enterprise teams that route LLM traffic through a managed gateway list that gateway here so TASS classifies it as an llm_execution capability.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "internal_llm_wrappers": {
+      "type": "array",
+      "description": "Internal LLM wrapper modules and their declared gateway hosts. module is matched against dep cap IDs/names using glob syntax; gateway is the optional hostname the wrapper routes to, used to populate Endpoints[] so T-9 reconciliation produces a normal explicit match.",
+      "items": {
+        "type": "object",
+        "required": ["module"],
+        "additionalProperties": false,
+        "properties": {
+          "module": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Go import path pattern matched against dependency cap IDs and names. Supports glob syntax (e.g. corp/ai/*)."
+          },
+          "gateway": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Hostname of the LLM gateway this wrapper routes to (e.g. llm-gateway.internal.corp). When provided, TASS populates Endpoints[] on the reclassified dep cap so T-9 reconciliation produces an explicit match rather than unanalyzed_reach."
+          }
+        }
+      }
     }
   }
 }

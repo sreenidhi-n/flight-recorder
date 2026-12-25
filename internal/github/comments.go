@@ -76,25 +76,13 @@ func (a *App) findTASSComment(ctx context.Context, token, owner, repo string, pr
 
 // RenderComment builds the Markdown body for a PR comment.
 // violations are contract hard-blocks rendered above the regular capability table.
-// An optional AISignal may be passed as the last argument; when IsAIGenerated is
-// true a warning badge is injected at the top of the comment.
-func RenderComment(scanID string, novelCaps []contracts.Capability, violations []contract.Violation, baseURL string, ai ...AISignal) string {
+// gaps lists files TASS could not scan at the head SHA; they are disclosed as a
+// coverage section so reviewers know what was excluded.
+// capAges maps cap_id → days unreviewed (0 = Group A, new; >0 = Group B, re-surfacing).
+// revertedPresent lists caps reverted but still detected at head (Group C).
+// Both capAges and revertedPresent are nil-safe.
+func RenderComment(scanID string, novelCaps []contracts.Capability, violations []contract.Violation, gaps []contracts.CoverageGap, baseURL string, capAges map[string]int, revertedPresent []contracts.Capability) string {
 	var b strings.Builder
-
-	// --- AI-generated code badge (injected first, before all other sections) ---
-	var aiSig AISignal
-	if len(ai) > 0 {
-		aiSig = ai[0]
-	}
-	if aiSig.IsAIGenerated {
-		fmt.Fprintf(&b, "> 🤖 **AI-Generated Code Detected: Stricter capability review applied.**\n")
-		if len(aiSig.Signals) > 0 {
-			for _, s := range aiSig.Signals {
-				fmt.Fprintf(&b, "> - %s\n", s)
-			}
-		}
-		fmt.Fprintf(&b, "\n")
-	}
 
 	// --- Contract violations section (hard blocks) ---
 	if len(violations) > 0 {
@@ -119,65 +107,40 @@ func RenderComment(scanID string, novelCaps []contracts.Capability, violations [
 		fmt.Fprintf(&b, "\n")
 	}
 
-	// --- Fuzz-required section (Ironclad Phase 3 Red-Teaming) ---
-	// Render a blocking warning for any capabilities that lack fuzz tests.
-	var fuzzRequiredCaps []contracts.Capability
-	for _, cap := range novelCaps {
-		if cap.RequiresFuzzing {
-			fuzzRequiredCaps = append(fuzzRequiredCaps, cap)
-		}
-	}
-	if len(fuzzRequiredCaps) > 0 {
-		plural := "capability"
-		if len(fuzzRequiredCaps) > 1 {
-			plural = "capabilities"
-		}
-		fmt.Fprintf(&b, "## 🧪 TASS — %d %s require fuzz tests\n\n", len(fuzzRequiredCaps), plural)
-		fmt.Fprintf(&b, "> ⚠️ **The \"TASS: Dynamic Red-Team\" check is blocking this PR.**\n")
-		fmt.Fprintf(&b, "> High-risk capabilities were detected without a corresponding `FuzzX` function in the adjacent `_test.go` file.\n")
-		fmt.Fprintf(&b, "> Add fuzz tests and re-push to clear this block.\n\n")
-		fmt.Fprintf(&b, "| Capability | Category | Location |\n")
-		fmt.Fprintf(&b, "|---|---|---|\n")
-		for _, cap := range fuzzRequiredCaps {
-			loc := cap.Location.File
-			if cap.Location.Line > 0 {
-				loc = fmt.Sprintf("%s:%d", cap.Location.File, cap.Location.Line)
-			}
-			fmt.Fprintf(&b, "| %s %s | `%s` | `%s` |\n",
-				categoryEmoji(cap.Category), cap.Name,
-				formatCategory(cap.Category), loc,
-			)
-		}
-		fmt.Fprintf(&b, "\n")
-	}
-
 	// --- Regular capabilities section ---
-	// Count non-violated novel caps (those that need human review)
-	var reviewableCaps []contracts.Capability
+	// Partition non-violated novel caps into Group A (new) and Group B (re-surfacing).
+	var groupA, groupB []contracts.Capability
 	for _, cap := range novelCaps {
-		if !cap.ContractViolated {
-			reviewableCaps = append(reviewableCaps, cap)
+		if cap.ContractViolated {
+			continue
+		}
+		if days := capAges[cap.ID]; days > 0 {
+			groupB = append(groupB, cap)
+		} else {
+			groupA = append(groupA, cap)
 		}
 	}
+	reviewableCaps := append(groupA, groupB...) //nolint:gocritic
 
-	if len(novelCaps) == 0 && len(violations) == 0 {
+	if len(novelCaps) == 0 && len(violations) == 0 && len(gaps) == 0 {
 		fmt.Fprintf(&b, "## TASS — No New Capabilities Detected\n\n")
 		fmt.Fprintf(&b, "TASS scanned this PR and found no new capabilities. All clear!\n\n")
 		fmt.Fprintf(&b, "%s%s -->\n", tassMarkerPrefix, scanID)
 		return b.String()
 	}
 
-	if len(reviewableCaps) > 0 {
+	// Group A: new capabilities
+	if len(groupA) > 0 {
 		noun := "Capability Needs"
-		if len(reviewableCaps) != 1 {
+		if len(groupA) != 1 {
 			noun = "Capabilities Need"
 		}
-		fmt.Fprintf(&b, "## 🔍 TASS — %d New %s Review\n\n", len(reviewableCaps), noun)
+		fmt.Fprintf(&b, "## 🔍 TASS — %d New %s Review\n\n", len(groupA), noun)
 		fmt.Fprintf(&b, "> ⛔ **This PR is blocked.** All capabilities must be reviewed on TASS before this branch can merge.\n\n")
 		fmt.Fprintf(&b, "| # | Capability | Category | Detected In | Layer |\n")
 		fmt.Fprintf(&b, "|---|------------|----------|-------------|-------|\n")
 
-		for i, cap := range reviewableCaps {
+		for i, cap := range groupA {
 			location := cap.Location.File
 			if cap.Location.Line > 0 {
 				location = fmt.Sprintf("%s:%d", cap.Location.File, cap.Location.Line)
@@ -194,8 +157,40 @@ func RenderComment(scanID string, novelCaps []contracts.Capability, violations [
 				formatLayer(cap.Source),
 			)
 		}
+		fmt.Fprintf(&b, "\n")
+	}
 
-		fmt.Fprintf(&b, "\n**[Review & Verify on TASS](%s/verify/%s)**\n\n", baseURL, scanID)
+	// Group B: re-surfacing unreviewed capabilities
+	if len(groupB) > 0 {
+		noun := "Re-Surfacing (Unreviewed Across Pushes)"
+		fmt.Fprintf(&b, "## 🔁 TASS — %d %s\n\n", len(groupB), noun)
+		fmt.Fprintf(&b, "| # | Capability | Category | Unreviewed | Detected In | Layer |\n")
+		fmt.Fprintf(&b, "|---|------------|----------|------------|-------------|-------|\n")
+
+		for i, cap := range groupB {
+			location := cap.Location.File
+			if cap.Location.Line > 0 {
+				location = fmt.Sprintf("%s:%d", cap.Location.File, cap.Location.Line)
+			}
+			if location == "" {
+				location = "—"
+			}
+			days := capAges[cap.ID]
+			fmt.Fprintf(&b, "| %d | %s | %s %s | %d days | `%s` | %s |\n",
+				i+1,
+				cap.Name,
+				categoryEmoji(cap.Category),
+				formatCategory(cap.Category),
+				days,
+				location,
+				formatLayer(cap.Source),
+			)
+		}
+		fmt.Fprintf(&b, "\nReview now — after merge this cap is tracked on the dashboard, not in PR comments.\n\n")
+	}
+
+	if len(reviewableCaps) > 0 {
+		fmt.Fprintf(&b, "**[Review & Verify on TASS](%s/verify/%s)**\n\n", baseURL, scanID)
 
 		fmt.Fprintf(&b, "<details>\n")
 		fmt.Fprintf(&b, "<summary>What is this?</summary>\n\n")
@@ -206,6 +201,43 @@ func RenderComment(scanID string, novelCaps []contracts.Capability, violations [
 	} else if len(violations) > 0 {
 		// Only violations, no reviewable caps
 		fmt.Fprintf(&b, "Resolve the contract violations above to unblock this PR.\n\n")
+	}
+
+	// Group C: reverted-but-still-present capabilities (informational only)
+	if len(revertedPresent) > 0 {
+		fmt.Fprintf(&b, "## ⚠️ Reverted Capabilities Still Present\n\n")
+		fmt.Fprintf(&b, "| Capability | Category | Detected In | Reverted |\n")
+		fmt.Fprintf(&b, "|------------|----------|-------------|----------|\n")
+		for _, cap := range revertedPresent {
+			location := cap.Location.File
+			if location == "" {
+				location = "—"
+			}
+			fmt.Fprintf(&b, "| %s | %s %s | `%s` | yes |\n",
+				cap.Name,
+				categoryEmoji(cap.Category),
+				formatCategory(cap.Category),
+				location,
+			)
+		}
+		fmt.Fprintf(&b, "\nThese capabilities were marked reverted but are still detected. Non-observation in most PRs is expected — dashboard and SIEM track removal.\n\n")
+	}
+
+	// --- Coverage gaps section ---
+	// Disclose any files TASS could not scan. "TASS never reports coverage it does not have." (D-20)
+	if len(gaps) > 0 {
+		fmt.Fprintf(&b, "## ⚠️ TASS — Coverage Gaps\n\n")
+		fmt.Fprintf(&b, "> TASS could not scan %d file(s). These files are excluded from capability detection for this PR.\n\n", len(gaps))
+		fmt.Fprintf(&b, "| File | Ref | Reason |\n")
+		fmt.Fprintf(&b, "|------|-----|--------|\n")
+		for _, g := range gaps {
+			ref := g.Ref
+			if len(ref) > 8 {
+				ref = ref[:8]
+			}
+			fmt.Fprintf(&b, "| `%s` | `%s` | %s |\n", g.Path, ref, g.Reason)
+		}
+		fmt.Fprintf(&b, "\n")
 	}
 
 	fmt.Fprintf(&b, "%s%s -->\n", tassMarkerPrefix, scanID)

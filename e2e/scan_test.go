@@ -118,17 +118,18 @@ require (
 		}
 	}
 
-	// tass scan should exit 1 (novel capabilities found).
+	// tass scan --strict should exit 1 when novel capabilities are found.
 	cmd := exec.Command(bin, "scan",
 		"--path", dir,
 		"--base", "HEAD~1",
 		"--rules-dir", rulesDir(t),
 		"--format", "text",
+		"--strict",
 	)
 	out, _ := cmd.CombinedOutput()
 
 	if cmd.ProcessState.ExitCode() != 1 {
-		t.Errorf("expected exit code 1 (novel caps), got %d\noutput:\n%s",
+		t.Errorf("expected exit code 1 (novel caps, --strict), got %d\noutput:\n%s",
 			cmd.ProcessState.ExitCode(), out)
 	}
 	if !strings.Contains(string(out), "dep:go:github.com/stripe/stripe-go/v76") {

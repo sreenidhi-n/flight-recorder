@@ -1,0 +1,45 @@
+#### Suggested Mitigation: Kubernetes securityContext — read-only root filesystem
+
+| Field | Value |
+|-------|-------|
+| **Capability** | `os.WriteFile` |
+| **ID** | `ast:go:os:file:WriteFile` |
+| **Detected at** | `util/export.go:33` |
+| **Contract rule** | `forbidden` |
+| **Reason** | category "filesystem_operation" is forbidden |
+
+```yaml
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10000
+    fsGroup: 10000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: <container-name>
+      # Tass mitigation: capability "os.WriteFile" detected at util/export.go:33.
+      # Enforce a read-only root filesystem to contain filesystem writes.
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 10000
+        capabilities:
+          drop:
+            - ALL
+      # If the application needs writable scratch space, mount an emptyDir.
+      # Only mount the minimum paths your application writes to.
+      volumeMounts:
+        - name: tmp-dir
+          mountPath: /tmp
+        - name: cache-dir
+          mountPath: /var/cache/<your-service>
+  volumes:
+    - name: tmp-dir
+      emptyDir: {}
+    - name: cache-dir
+      emptyDir: {}
+```
+
+> ⚠️ This snippet is a generated starting point. Review and adapt it for your specific infrastructure before applying.

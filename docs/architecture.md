@@ -1,6 +1,6 @@
 # TASS — Architecture Specification
 
-**Version:** 0.3 · **Spec ref:** capability-manifest-spec@0.1 · **Status:** Active
+**Version:** 0.7 · **Spec ref:** capability-manifest-spec@0.1 · **Status:** Active
 
 This document is the absolute boundary definition for all TASS implementation work. Every invariant stated here is enforced. Deviation is a defect.
 
@@ -46,7 +46,7 @@ These constraints are non-negotiable. Any commit that violates one is rejected.
 | I-4 | Zero external assets at runtime | No React, Vue, Angular, Tailwind, Pico CSS, external fonts, CDN links, or JavaScript charting libraries. The UI is Templ + HTMX + hand-written CSS. PDF output uses standard Type1 core fonts. Tree-sitter rules are embedded via `//go:embed`. |
 | I-5 | All secrets via environment variables | Private key is written to disk only by `docker-entrypoint.sh` at container boot, never committed to the image or repository. |
 | I-6 | No `sync.Mutex` parser serialization | Tree-sitter parsers are instantiated per worker goroutine, not shared behind a global lock (see AP-6). |
-| I-7 | No Check Run may conclude `action_required` or `failure` except on a `tass.contract.yaml` violation | Novel-but-permitted capabilities are recorded, not gated. Merge blocking is reserved for policy the customer authored. |
+| I-7 | A Check Run may block a merge (`failure` or `action_required`) under exactly three conditions: **POLICY failure** — `tass.contract.yaml` violation, unconditional and not configurable; **OPERATIONAL failure** — TASS could not produce a reliable result (coverage threshold D-25, stale base SHA K-1, fetch abort), always resolvable by re-running, never by editing code; **OPT-IN capability gate** — `enforcement.block_on: [novel_capability]` in the customer's own contract. All other outcomes conclude `success`. | Novel-but-permitted capabilities are recorded, not gated. The policy/operational distinction in failure titles must be unambiguous at a glance (someone seeing red must know instantly: edit code, or re-run). |
 | I-8 | TASS requires `contents: read` on the GitHub App. It never writes to a customer repository. | The Capability Bill of Materials (CBOM) is a generated export derived from authoritative SQLite state, not a committed artifact. Removes merge-conflict surface and the third-party-write vendor objection. |
 
 ### 1.2 Package Dependency Graph
@@ -100,11 +100,16 @@ Layer 0 — Dependency Diffing
   ID:     dep:{go|py|npm}:{package_path}
 
 Layer 1 — Tree-sitter AST Queries
-  Input:  Changed source files (.go, .py, .js, .mjs, .cjs) at HEAD
+  Input:  Changed source files (.go, .py, .js, .mjs, .cjs) at HEAD and BASE
   Output: []Capability{Category: <from .meta.yaml>, Source: layer1_ast}
   ID:     ast:{lang}:{cap_id}:{symbol_capture_text}
-  Note:   Entire file is AST-scanned, not just changed lines.
-          manifest.Diff filters by ID.
+  Note:   Entire file is AST-scanned at HEAD and BASE (AP-1 fix).
+          Novel = caps(HEAD file) − caps(BASE file) − caps(manifest).
+          Base cap IDs are cached by (repo_id, base_sha, path, rules_hash)
+          to avoid re-fetching and re-scanning the same base commit (J-1).
+          BASE fetch failures record a GapNotCompared gap and treat all head
+          caps as novel (conservative, D-19). Extension changes (e.g. .py→.go)
+          also record GapNotCompared — ID namespaces differ (J-2).
 
 Layer 2 — Runtime Reconciliation
   Input:  VPC flow logs, DNS query logs, or structured network telemetry
@@ -188,7 +193,7 @@ Evaluated on the **novel** slice only, in this exact order:
 
 Rules 1 and 2 are per-capability. Rule 3 is evaluated after all per-capability checks.
 
-CLI exit codes: `0` = clean or novel-but-permitted (I-7; novel capabilities are recorded but are not a failure), `1` = contract violation (hard block). Pass `--strict` to restore exit `1` on any novel capability for teams that want local gating.
+CLI exit codes: `0` = clean or novel-but-permitted (default; novel capabilities recorded, not a failure — I-7/D-6), `1` = novel capabilities present (`--strict` mode only), `2` = contract violation (hard block; always distinct from exit 1 so CI can branch on kind of failure). Pass `--strict` to enable exit `1` for any novel capability.
 
 `tass.contract.yaml` is fetched from the **base branch** via Contents API, never the PR head. This prevents contract bypass via PR (AP-8).
 
@@ -245,7 +250,7 @@ Two output modes:
 
 **Fuzz stub generation** (`internal/mitigation/fuzz_stub.go`):
 
-`GenerateFuzzStub(cap Capability) string` is an **on-demand artifact** — it produces a ready-to-paste `testing.F` fuzz harness tailored to the capability's category. It is invoked from the verify page UI ("Generate fuzz stub →" action) and from the `tass mitigation` CLI subcommand. It is not a gate and does not affect any Check Run conclusion.
+`GenerateFuzzStub(cap Capability) string` is an **on-demand artifact** — it produces a ready-to-paste `testing.F` fuzz harness tailored to the capability's category. It is exposed via `tass fuzz-stub <capability-id>` (CLI) and `GET /api/v1/fuzz-stub/{capability_id}` (API, returns `text/plain` Go source). Both accept an optional `--at <sha>` / `?at=<sha>` parameter to pin the lookup to a specific commit SHA; omitting it uses the most recent scan containing the capability. It is not a gate and does not affect any Check Run conclusion.
 
 | Category | Template | Key corpus entries |
 |---|---|---|
@@ -291,13 +296,18 @@ TASS uses a **single native GitHub Check Run** (Checks API v3) for enforcement. 
 
 **Check Run: "TASS: Capability Review"**
 
-| Scenario | Conclusion | Merge effect |
-|---|---|---|
-| No novel capabilities | `success` | PR can merge immediately |
-| Novel capabilities present, no contract violation | `success` | PR can merge — capabilities are recorded in SQLite and surface on the dashboard for review, but do not block merge (I-7) |
-| Contract violations present | `failure` | PR hard-blocked; cannot be resolved by review — requires `tass.contract.yaml` edit or removal of the offending code |
+| Scenario | Conclusion | Title category | Merge effect |
+|---|---|---|---|
+| No novel capabilities | `success` | — | PR can merge immediately |
+| Novel capabilities, no contract violation, no `block_on` | `success` | — | PR can merge — capabilities are recorded in SQLite and surface on the dashboard and PR comment for review (I-7) |
+| Novel capabilities, `enforcement.block_on: [novel_capability]` | `action_required` | — | PR blocked until capabilities are reviewed on TASS (opt-in only) |
+| Contract violations present | `failure` | **POLICY** — edit `tass.contract.yaml` or remove offending code | PR hard-blocked; not resolvable by re-running |
+| Stale base SHA — majority of modified files absent at base (K-1) | `failure` | **OPERATIONAL** — push to re-run | Scan result unreliable; resolves on next push |
+| Coverage threshold — majority of source files unfetchable (D-25) | `failure` | **OPERATIONAL** — push to re-run | Scan result incomplete; resolves on next push |
 
-The check run includes a `details_url` that links to the TASS verify page (`{baseURL}/verify/{scanID}`) when novel capabilities are present. The "Details" button on GitHub navigates to TASS for post-merge review and dashboard tracking.
+The check run includes a `details_url` that links to the TASS verify page (`{baseURL}/verify/{scanID}`) when novel capabilities are present, regardless of conclusion. The "Details" button on GitHub navigates to TASS for review and dashboard tracking.
+
+**Title format requirement (I-7):** policy and operational failure titles must be distinguishable at a glance. Someone seeing a red check must know immediately whether the resolution is "edit code" or "re-run." `PolicyFailureTitle` and `OperationalFailureTitle` in `internal/github/checks.go` enforce this.
 
 ### 4.3 PR Comment Structure
 
@@ -394,7 +404,7 @@ The following patterns have been observed in the codebase history and must not b
 
 | ID | Location | Problem | Correct pattern |
 |---|---|---|---|
-| AP-1 | `internal/scanner/scanner.go` | Layer 1 scans entire HEAD file; pre-existing unmanifested caps in touched files surface as novel. | Compare match IDs against the committed manifest AND a base-branch AST scan of the same file. |
+| AP-1 | `internal/scanner/scanner.go` | Layer 1 scans entire HEAD file; pre-existing unmanifested caps in touched files surface as novel. | **Fixed (T-2):** `novel = caps(HEAD file) − caps(BASE file) − caps(manifest)`. Base scan runs inside `ScanRemote`; `FetchBaseSourceFiles` fetches base content; cache at `base_cap_cache` table skips re-scan on warm hits. |
 | AP-2 | `internal/runtime/diff.go` | One goroutine per unique `dstIP:dstPort` in DNS resolution — goroutine storm on large VPC logs. | Bounded worker pool (`errgroup.SetLimit`). |
 | AP-3 | `internal/scanner/scanner.go` | `gitShowFile` returns `nil, nil` on all failures — cannot distinguish "file not found" from operational errors. | Return sentinel error for object-not-found; propagate all other errors. |
 | AP-4 | `internal/scanner/gomod.go` | `// indirect` requires are silently skipped. Transitive deps with privileged capabilities are invisible. | Parse indirect requires; emit with `Confidence: 0.70` and `Note: "indirect dependency"`. |
@@ -424,3 +434,7 @@ Schema files are the reference implementation of `capability-manifest-spec`. Do 
 | 0.1 | 2026-04-01 | Initial spec |
 | 0.2 | 2026-05-04 | Added §3.2 Red-Teaming Loop, dual Check Run architecture, fuzz-presence gate |
 | 0.3 | 2026-07-23 | I-7 (no blocking on novel-but-permitted caps), I-8 (read-only GitHub App, no repo writes); retired dual Check Run — single "TASS: Capability Review" run, `failure` only on contract violation; deleted §3.2 Red-Teaming Loop — `GenerateFuzzStub` demoted to on-demand artifact under §3.1; added §2.7 Layer 2 Runtime Reconciliation as first-class detection layer; removed pipeline steps 4 (red-team check run), 14 (fuzz-presence), 15 (AI-signature detection), 18 (red-team check update); removed manifest commit from §4.4 (I-8); TASS wordmark stands alone — retired expansion "Trusted AI Security Scanner"; `tass.manifest.yaml` referred to as Capability Bill of Materials (CBOM) when naming the artifact concept |
+| 0.4 | 2026-07-23 | T-2: AP-1 fix — Layer 1 base subtraction (`novel = caps(HEAD) − caps(BASE) − caps(manifest)`); `ScanRemote` gains `baseSources` + `baseCapIDsOverride` params; pipeline step 5b (`FetchBaseSourceFiles`) + step 5c (cache lookup) + step 8b (cache store); `CoverageGap.Kind` split into `GapNotScanned` (counts toward failure threshold) vs `GapNotCompared` (conservative, does not count); `base_cap_cache` SQLite table (migration 007) keyed on `(repo_id, base_sha, path, rules_hash)`; `ASTScanner.RulesHash` and `LoadRulesResult` added for stable cache invalidation; `PRFile.PreviousFilename` for rename handling (OQ-5); extension-change renames record `GapNotCompared` |
+| 0.5 | 2026-07-23 | T-4: novel-but-permitted caps stop blocking merges — check concludes `success` by default (D-6 / I-7); `enforcement.block_on: [novel_capability]` opt-in restores `action_required`; I-7 rewritten to distinguish POLICY failure (contract violation, unconditional) vs OPERATIONAL failure (coverage threshold D-25, stale SHA K-1) vs OPT-IN gate; `CheckSummary` gains `blocking bool` param — title reads "recorded" (non-blocking) vs "need verification" (opt-in blocking); `PolicyFailureTitle` and `OperationalFailureTitle` added for unambiguous check titles; `determineConclusion` extracted from pipeline step 12 for unit testing; `Contract.Enforcement.BlockOn` + `BlocksOnNovelCap()` added — `contract_violation` intentionally absent from schema enum (L-1: always active, not configurable); `enforcement` added to `contract.schema.json` |
+| 0.7 | 2026-07-24 | T-6: AI-signature detection deleted (D-9). `ai_detect.go`, `AISignal`, `CommitMeta`, `DetectAI`, `FetchPRCommits`, `CommitListEntry` and supporting types removed. `RenderComment` variadic `ai` param removed. AI badge section removed from PR comment output. `PRAuthorLogin` and `PRLinesChanged` removed from `ScanRequest`; pipeline step 10b deleted |
+| 0.6 | 2026-07-24 | T-5: deleted "TASS: Dynamic Red-Team" Check Run and fuzz-presence gate (`fuzz_check.go`); `RequiresFuzzing` field removed from `Capability`; fuzz-required PR comment section removed; pipeline creates exactly one Check Run per run (N-3); `GenerateFuzzStub` rewired as `tass fuzz-stub <capability-id>` CLI and `GET /api/v1/fuzz-stub/{capability_id}` API; `GetCapabilityByID(ctx, id, at)` added to Store interface (exact match via `json_each` + `json_extract`, OQ-10); `ErrCapabilityNotFound` sentinel added to `pkg/errs`; §3.1 updated to reflect new fuzz-stub access path |

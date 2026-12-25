@@ -142,6 +142,118 @@ func GenerateMitigation(v contract.Violation) string {
 	return buildMarkdown(ctx, heading, fence, snippet)
 }
 
+// GenerateMitigationFromCap returns Markdown mitigation guidance for a capability
+// that is not associated with a specific contract violation (on-demand path —
+// T-10). Rule and Reason are empty; the Contract rule table row is omitted.
+func GenerateMitigationFromCap(cap contracts.Capability) string {
+	ctx := buildContextFromCap(cap)
+
+	var snippet, fence, heading string
+	switch cap.Category {
+	case contracts.CatNetworkAccess:
+		snippet = render(templates.NetworkPolicy, ctx)
+		fence = "yaml"
+		heading = "Kubernetes NetworkPolicy — restrict egress"
+	case contracts.CatExternalAPI, contracts.CatLLMExecution:
+		snippet = render(templates.IAMPolicy, ctx)
+		fence = "json"
+		heading = "AWS IAM Policy — least-privilege external API access"
+	case contracts.CatDatabaseOp:
+		snippet = render(templates.SQLGrant, ctx)
+		fence = "sql"
+		heading = "SQL Grant — least-privilege database access"
+	case contracts.CatFileSystem:
+		snippet = render(templates.ReadOnlyFS, ctx)
+		fence = "yaml"
+		heading = "Kubernetes securityContext — read-only root filesystem"
+	case contracts.CatPrivilege:
+		snippet = render(templates.DropCaps, ctx)
+		fence = "yaml"
+		heading = "Kubernetes securityContext — drop ALL Linux capabilities"
+	default:
+		return buildGenericMitigation(ctx)
+	}
+	return buildMarkdown(ctx, heading, fence, snippet)
+}
+
+// GenerateMitigationDataFromCap returns structured MitigationData for a capability
+// without a violation context. The Snippet field is byte-identical to what
+// GenerateMitigationFromCap embeds inside the Markdown fence (cross-surface guarantee).
+func GenerateMitigationDataFromCap(cap contracts.Capability) MitigationData {
+	ctx := buildContextFromCap(cap)
+	switch cap.Category {
+	case contracts.CatNetworkAccess:
+		return MitigationData{
+			Heading:  "Kubernetes NetworkPolicy — restrict egress",
+			Language: "yaml",
+			Snippet:  render(templates.NetworkPolicy, ctx),
+			Ctx:      ctx,
+		}
+	case contracts.CatExternalAPI, contracts.CatLLMExecution:
+		return MitigationData{
+			Heading:  "AWS IAM Policy — least-privilege external API access",
+			Language: "json",
+			Snippet:  render(templates.IAMPolicy, ctx),
+			Ctx:      ctx,
+		}
+	case contracts.CatDatabaseOp:
+		return MitigationData{
+			Heading:  "SQL Grant — least-privilege database access",
+			Language: "sql",
+			Snippet:  render(templates.SQLGrant, ctx),
+			Ctx:      ctx,
+		}
+	case contracts.CatFileSystem:
+		return MitigationData{
+			Heading:  "Kubernetes securityContext — read-only root filesystem",
+			Language: "yaml",
+			Snippet:  render(templates.ReadOnlyFS, ctx),
+			Ctx:      ctx,
+		}
+	case contracts.CatPrivilege:
+		return MitigationData{
+			Heading:  "Kubernetes securityContext — drop ALL Linux capabilities",
+			Language: "yaml",
+			Snippet:  render(templates.DropCaps, ctx),
+			Ctx:      ctx,
+		}
+	default:
+		return MitigationData{Ctx: ctx, IsGeneric: true}
+	}
+}
+
+// MarkdownFromData converts structured MitigationData back into Markdown.
+// Used by CLI and API to render the structured form (from ForCap) as Markdown.
+func MarkdownFromData(d MitigationData) string {
+	if d.IsGeneric {
+		return buildGenericMitigation(d.Ctx)
+	}
+	return buildMarkdown(d.Ctx, d.Heading, d.Language, d.Snippet)
+}
+
+// buildContextFromCap builds a MitigationContext from a raw capability (no violation).
+// Rule and Reason are left empty; buildMarkdown omits their table rows when empty.
+func buildContextFromCap(cap contracts.Capability) MitigationContext {
+	name := cap.Name
+	if name == "" {
+		name = cap.ID
+	}
+	if name == "" {
+		name = "(unknown capability)"
+	}
+	loc := cap.Location.File
+	if cap.Location.Line > 0 && loc != "" {
+		loc = fmt.Sprintf("%s:%d", loc, cap.Location.Line)
+	}
+	return MitigationContext{
+		CapabilityName: name,
+		CapabilityID:   cap.ID,
+		Category:       string(cap.Category),
+		Location:       loc,
+		Slug:           slugify(cap.ID),
+	}
+}
+
 // buildContext extracts all template-data fields from a Violation.
 func buildContext(v contract.Violation) MitigationContext {
 	cap := v.Capability
@@ -197,7 +309,9 @@ func buildMarkdown(ctx MitigationContext, heading, fence, snippet string) string
 	if ctx.Location != "" {
 		fmt.Fprintf(&b, "| **Detected at** | `%s` |\n", ctx.Location)
 	}
-	fmt.Fprintf(&b, "| **Contract rule** | `%s` |\n", ctx.Rule)
+	if ctx.Rule != "" {
+		fmt.Fprintf(&b, "| **Contract rule** | `%s` |\n", ctx.Rule)
+	}
 	if ctx.Reason != "" {
 		fmt.Fprintf(&b, "| **Reason** | %s |\n", ctx.Reason)
 	}
@@ -226,7 +340,9 @@ func buildGenericMitigation(ctx MitigationContext) string {
 	if ctx.Location != "" {
 		fmt.Fprintf(&b, "| **Detected at** | `%s` |\n", ctx.Location)
 	}
-	fmt.Fprintf(&b, "| **Contract rule** | `%s` |\n", ctx.Rule)
+	if ctx.Rule != "" {
+		fmt.Fprintf(&b, "| **Contract rule** | `%s` |\n", ctx.Rule)
+	}
 	if ctx.Reason != "" {
 		fmt.Fprintf(&b, "| **Reason** | %s |\n", ctx.Reason)
 	}

@@ -58,11 +58,52 @@ type Capability struct {
 	ContractViolated        bool   `json:"contract_violated,omitempty" yaml:"contract_violated,omitempty"`
 	ContractViolationReason string `json:"contract_violation_reason,omitempty" yaml:"contract_violation_reason,omitempty"`
 
-	// RequiresFuzzing is set by the pipeline's fuzz-presence check when this
-	// capability's category (database_operation, external_api, llm_execution)
-	// lacks a corresponding FuzzX function in the adjacent _test.go file.
-	// When true, the "TASS: Dynamic Red-Team" Check Run blocks the PR.
-	RequiresFuzzing bool `json:"requires_fuzzing,omitempty" yaml:"requires_fuzzing,omitempty"`
+	// Endpoints holds specific network endpoints (hostnames, URLs) associated with this
+	// capability. Populated by Layer 1 AST rules for network_access and external_api caps
+	// starting with T-9. Empty for pre-T-9 caps — scraper fallback applies (AP-5 / LL-4).
+	Endpoints []string `json:"endpoints,omitempty" yaml:"endpoints,omitempty"`
+}
+
+// GapKind classifies why a CoverageGap exists. The two kinds have opposite
+// reliability implications: not_scanned is a real hole; not_compared is
+// conservative over-inclusion (D-24, J-2).
+type GapKind string
+
+const (
+	// GapNotScanned means the HEAD file fetch failed — the file was genuinely
+	// unexamined. Every capability it might contain is invisible to this scan.
+	// These gaps count toward the operational-failure threshold (D-25).
+	GapNotScanned GapKind = "not_scanned"
+
+	// GapNotCompared means the file WAS scanned at HEAD; all its capabilities
+	// surface as novel because the base version was unavailable or incomparable
+	// (new file, renamed file with extension change). Over-inclusive, safe direction.
+	// These gaps do NOT count toward the operational-failure threshold.
+	GapNotCompared GapKind = "not_compared"
+
+	// GapStaleSHA means a file that GitHub marked as modified/renamed was absent
+	// at the base SHA — a contradiction indicating a stale or invalid base SHA.
+	// The file WAS scanned at HEAD so all caps appear novel (same as not_compared).
+	// These gaps count toward the stale-SHA operational-failure threshold (K-1).
+	GapStaleSHA GapKind = "stale_sha"
+
+	// GapTransitiveUnanalyzed indicates that transitive/indirect dependencies for an
+	// ecosystem are present but were not individually analyzed because no lockfile
+	// (poetry.lock, package-lock.json) was available at scan time.
+	//
+	// Path holds an ecosystem token ("python", "javascript") — NOT a file path,
+	// despite the field name. One gap per ecosystem per scan.
+	GapTransitiveUnanalyzed GapKind = "transitive_unanalyzed"
+)
+
+// CoverageGap records a file that TASS was unable to scan or compare at the
+// expected ref. Gaps are disclosed in PR comments and check run summaries; they
+// do not abort the scan. "TASS never reports coverage it does not have." (D-20)
+type CoverageGap struct {
+	Path   string  `json:"path"`
+	Ref    string  `json:"ref"`
+	Reason string  `json:"reason"`
+	Kind   GapKind `json:"kind"`
 }
 
 // CapabilitySet is the complete output of a scan run.
@@ -71,6 +112,11 @@ type CapabilitySet struct {
 	ScanTime     time.Time    `json:"scan_time"`
 	CommitSHA    string       `json:"commit_sha,omitempty"`
 	Capabilities []Capability `json:"capabilities"`
+	// AllHeadCapabilities holds every capability detected at the PR head BEFORE
+	// base-subtraction (AP-1) and manifest diffing. Used by the CRS pipeline (T-4b)
+	// to record what is present in the head — not just what is novel.
+	// json:"-" ensures this field is NEVER serialized into capabilities_json storage.
+	AllHeadCapabilities []Capability `json:"-"`
 }
 
 // VerificationDecision is a developer's confirm/revert choice.

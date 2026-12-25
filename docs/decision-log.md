@@ -1,6 +1,6 @@
 # TASS — Decision Log
 
-**Status:** Living document · **Last updated:** 2026-07-29 (T-3 merged, D-72…D-77 added)
+**Status:** Living document · **Last updated:** 2026-09-04 (D-80–D-85 added: retroactive BP-1…BP-5 decisions + Locations init bug)
 **Companion docs:** `architecture.md` (enforced spec) · `docs/repositioning-work-order.md` (task list)
 
 ---
@@ -732,6 +732,133 @@ The new source value means "pre-existing, newly analyzed" — semantically `init
 
 ---
 
+### D-78 · Tier 1 governance UI: three-kind visual hierarchy, worst-first; D-64 phantom-clean guard at the surface · 2026-07-30
+
+The four governance states rendered in the dashboard and `/graph` view use **three distinct visual kinds**, not four uniform list items. The distinction is enforced by icon+label, not color alone — survives grayscale and monochrome print contexts:
+
+| Kind | CSS token | Icon | Label | States |
+|---|---|---|---|---|
+| **SEVERITY** | `var(--amber)` | ⚠ | HIGH SEVERITY | `unreviewed_merged`, `unanalyzed_reach` |
+| **CONTRADICTION** | `var(--crimson)` | ⊘ | VIOLATED | `reverted_present` |
+| **STATUS** | `var(--blue)` | ⟳ | Scanning… / Awaiting first scan | `pending`, `in_progress`, `none+TotalScans==0` |
+
+Rendered in three locations, each sorted contradiction-first then severity then status:
+
+1. **Dashboard governance stat-card row** — installation-level totals; appears only when at least one count is nonzero
+2. **Dashboard repo table Governance column** — per-repo inline pills
+3. **Graph page governance findings section** — above the capability table; rows sorted worst-first
+
+**D-64 phantom-clean guard:** the numeric capability count columns are *structurally suppressed* for any repo where `BaselineStatus == "pending" || "in_progress" || ("none" && TotalScans == 0)`. Zero is never displayed — the STATUS pill takes its place. The TT-1 sub-window (repo just installed: no baseline row yet, no scans at all) triggers via the `none && TotalScans == 0` branch. This closes the D-64 phantom-clean gap at the UI surface: a mid-baseline repo can never read as "clean with 0 capabilities." Suppression is structural — the column doesn't appear, not badged over.
+
+**`unanalyzed_reach` is a reconciliation finding, not a CBOM state.** Stored in `reconciliation_findings` with `finding_type = 'unanalyzed_reach'`, drawn from each repo's most recent reconciliation run via a CTE. Renders as SEVERITY because production egress with no static account is the same risk class as an unreviewed merged capability — both represent reach that no human authorized.
+
+**Three batch storage methods** added to avoid N+1 queries at dashboard load:
+
+- `GetBaselineStatusByInstallation(ctx, installationID)` — LEFT JOIN on `scan_results WHERE scan_kind='baseline'`; repos with no baseline row return `'none'`
+- `GetUnreviewedMergedCountByInstallation(ctx, installationID)` — correlated NOT EXISTS per repo; excludes `baselineSourcesSQL` (`source = 'init' OR source = 'lockfile_introduction'`)
+- `GetUnanalyzedReachCountByInstallation(ctx, installationID)` — CTE finds latest reconciliation run per repo; counts `finding_type = 'unanalyzed_reach'`
+
+**Why three kinds, not four.** Flattening VIOLATED and HIGH SEVERITY and Scanning… into a uniform list gives equal visual weight to a scan-in-progress and a capability that shipped to production with no authorization. The CISO's first move ("show me the problems") must surface above fold without filter interaction. The contradiction/severity/status vocabulary enforces triage order structurally at every rendering location.
+
+**CSS token discipline:** `var(--amber)` and `var(--blue)` for foreground text; tinted hex only for card backgrounds (e.g., `#FFFBEB`). Foreground-as-hex drifts from theme; foreground-as-token is enforced. `.cbom-pill` base class with `--severity`, `--contradiction`, `--status` modifiers.
+
+### D-79 · Gating invariant: contract violations unconditional, novel_capability opt-in, nothing else · 2026-09-04 · clarification of D-6
+
+**Rule.** Exactly two things can gate a PR merge in TASS:
+
+1. **Contract violation** — always gates. Cannot be opted out. Absent from the `block_on` schema enum precisely so that opting out is not expressible. [D-27]
+2. **Novel capability** — gates *iff* the base-branch contract sets `enforcement.block_on: [novel_capability]`. Default OFF. [D-6]
+
+Nothing else gates. Operational failures (stale SHA, coverage threshold breach) set `ConclusionFailure` but are re-run failures, not policy gates — the code is not being judged.
+
+Priority order in `determineConclusion` (`internal/github/pipeline.go`): operational → contract violation → opt-in novel gate → success. First match wins. Confirmed against source 2026-09-04.
+
+**Why this is a decision, not a doc-note.** The earlier phrasing "novel-but-permitted caps do not gate" (D-6 body) is true *for the default configuration* and false *for the opt-in*. A future session reading only the default-case sentence would incorrectly conclude that `block_on: [novel_capability]` was a stale schema field or a UI flag with no wired enforcement. D-79 is the canonical single sentence for future reference: **two gates, one unconditional, one opt-in, exhaustive.**
+
+**How to apply.** Any external-facing description of TASS gating behavior must state both. The one-liner "TASS blocks PR merges only on contract violation" is accurate only for the default configuration and must be qualified when accuracy across the configured surface matters (procurement docs, product pages, CBOM narrative). The internal invariant file (`docs/invariants.md`) states both cases without a default qualifier.
+
+**Why the opt-in exists (from D-6).** Some orgs want strictness. Removing the escape hatch would push those orgs off the product; leaving it unlabelled would train reflexive click-through under the default and produce the same failure mode the fuzz gate had (D-8). Making it opt-in preserves both audiences: the developer-friendly default and the strict-shop override, with the CBOM as the shared audit artifact.
+
+---
+
+### D-80 · BP-1: same-file capability deduplication — merge into Locations, not #N suffix · 2026-09-04 · retroactive
+
+**Context.** When `ScanBytes` encounters the same capability ID (e.g., `ast:go:net/http:client:Post`) more than once in a single file, two options existed.
+
+**Rejected: `#N` suffix.** Append a sequence suffix to create distinct IDs (`ast:go:net/http:client:Post#1`, `ast:go:net/http:client:Post#2`). This was the pre-fix legacy behavior.
+
+**Why the suffix was rejected.** Manifests are keyed on capability ID. A baseline entry for `ast:go:net/http:client:Post` (un-suffixed) would never match `…Post#1`. Every rescan that produces a suffixed ID — triggered by refactoring one call site into two, or by any file ordering change in the walk — generates a *novel* capability against the un-suffixed baseline. This invalidates existing manifests silently and at scale: the scan result changes without any behavioral change in the code. The suffix is an identity field contaminated with a call-count.
+
+**Taken: merge into `Locations`.** Keep a single ID; accumulate every call site into `Capability.Locations[]`. `Locations` is a detail field, not an identity field. Location count changes; the ID is stable.
+
+**Implementation.** `byID map[string]int` (ID → index in caps slice) in `ScanBytes` (`internal/scanner/ast.go:165`). First occurrence: `capsByID[baseID] = len(caps); caps = append(caps, Capability{Location: loc, Locations: []contracts.CodeLocation{loc}})`. Second and subsequent: `caps[idx].Locations = append(caps[idx].Locations, loc)`. `appendLocation` deduplicates on `(File, Line)` before appending (`scanner.go`).
+
+**Companion invariant.** The Locations slice always contains the primary Location (first occurrence's line number) as its first element. Test: `TestASTScanner_SameFileTwoCallsBothLinesInLocations` (`internal/scanner/ast_test.go`).
+
+---
+
+### D-81 · BP-2: enclosing function in RawEvidence — walk parent AST nodes · 2026-09-04 · retroactive
+
+**Context.** `RawEvidence` should name the enclosing function — `"http.Post in func sendPayment"` rather than `"http.Post"` — so reviewers can locate the call site without opening the file.
+
+**Rejected: cursor-based scope tracking.** A TreeSitter Query Cursor tracks scope as nodes are iterated. This requires maintaining a scope stack across the full node walk and handling closures, methods, and nested functions correctly. Complexity is high; the full walk was already in progress.
+
+**Taken: walk parent nodes.** `enclosingFuncName(node *sitter.Node) string` walks the parent chain from the matched node up to 20 levels. First match on `function_declaration`, `method_declaration`, or `func_literal` is returned. Max-depth cap prevents infinite loops on malformed parse trees. On no match (top-level call), RawEvidence omits the `"in func"` suffix.
+
+**Implementation.** `enclosingFuncName` (`internal/scanner/ast.go`, called from the capture-match loop).
+
+---
+
+### D-82 · BP-3: cross-file Locations population — byID map in scanner.go · 2026-09-04 · retroactive
+
+**Context.** When multiple source files contain the same capability ID, the scanner must accumulate all call sites across files rather than replacing the earlier entry with the later one (last-writer-wins).
+
+**Rejected: last-writer-wins.** The final file's `Capability` object replaces all prior entries for the same ID. Call sites from files processed earlier in the walk are silently dropped from the manifest. This is what the code did before the fix.
+
+**Taken: `byID map[string]int` in scanner.go.** Same pattern as D-80 (same-file), extended to `ScanRemote`, `scanRepoAST`, and both `ScanDiff` code paths. `initLocations` seeds `Locations` from the primary `Location` before any cross-file merge so `appendLocation` always starts from a valid slice.
+
+**Complementary to D-80.** D-80 handles same-file; D-82 handles cross-file. Together they make `Capability.ID` a stable global key regardless of call-site count or file distribution.
+
+---
+
+### D-83 · BP-4: LooksLikeEndpoint numeric-prefix gate — full label scan · 2026-09-04 · retroactive
+
+**Context.** `LooksLikeEndpoint` was rejecting valid hostnames whose first label began with a digit (e.g., `1.api.example.com`, `0xdata.io`).
+
+**The bug.** Early gate: `if h[0] >= '0' && h[0] <= '9' { return false }`. First character digit → immediately return false. A numeric first label is valid DNS and common in CDN hostnames and versioned API endpoints.
+
+**Rejected: extend the early gate.** Tighten the condition to "first label is *entirely* numeric." Still requires scanning the first label.
+
+**Taken: remove the early gate entirely.** Scan all dot-separated labels. Reject only if *every* label is numeric (after stripping a leading `v` — version strings). A hostname like `1.api.example.com` has non-numeric labels after the first and correctly passes.
+
+**Implementation.** `LooksLikeEndpoint` (`internal/runtime/manifest.go:145`).
+
+---
+
+### D-84 · BP-5: matchGlob crosses `:` — DP wildcard for capability ID patterns · 2026-09-04 · retroactive
+
+**Context.** Contract rules can match capabilities by glob pattern. Capability IDs use `:` as their separator (`ast:go:net/http:client:Post`). The prior implementation used `path.Match`, where `*` cannot cross `/`. Substituting `:` for `/` would let patterns match, but `:` appears in both the ID separator position and in URL hostname globs — the two uses are not distinguishable by substitution alone.
+
+**Rejected: replace `:` with `/` before matching.** Fragile. A pattern like `*.openai.com` would be mutilated. A pattern like `aws:*` translated to `aws/*` would work but only by accident.
+
+**Taken: DP-based wildcard where `*` crosses any character.** `matchGlob(pattern, text string) bool` implements a standard DP wildcard match (`dp[i][j]` = "pattern[:i] matches text[:j]") where `*` expands to any sequence of any bytes. Delegate to `path.Match` only when the pattern contains `/` but not `:` (pure URL hostname globs). `matchesAny` calls `matchGlob` on capability Name, ID, and RawEvidence.
+
+**Implementation.** `matchGlob` (`internal/contract/contract.go:16–57`).
+
+---
+
+### D-85 · Locations initialization bug — first-occurrence branch missed seeding · 2026-09-04
+
+**Bug.** `ScanBytes` created the first-occurrence `Capability` struct with `Locations` unset (nil). When a second occurrence arrived, `append(nil, loc2)` produced `[loc2]` — discarding loc1. The existing tests only checked `len(Locations)` against additional-location count (not total), so the first call site's line number was silently lost.
+
+**Fix.** Add `Locations: []contracts.CodeLocation{loc}` to the first-occurrence struct literal (`internal/scanner/ast.go:184`). One line.
+
+**Why `initLocations` in scanner.go couldn't fix it.** `initLocations` gates on `len(c.Locations) == 0`. After the second occurrence append, `len == 1` (only loc2). initLocations never fires. The seed must happen at creation.
+
+**Tests.** Three existing tests updated to expect correct totals (both call sites, not just additional ones). New test `TestASTScanner_SameFileTwoCallsBothLinesInLocations`: two `http.Post` calls at lines 6 and 7 → asserts `len == 2` AND both specific line numbers present.
+
+---
+
 ## 4. Task status
 
 | ID | Task | Status |
@@ -753,13 +880,13 @@ The new source value means "pre-existing, newly analyzed" — semantically `init
 | T-9 | Layer 2 promotion + AP-2 / AP-5 | ✅ merged · D-56, D-57 |
 | T-10 | Mitigation on demand | ✅ merged · D-71 |
 | T-11 | `tass ingest claude-security` | ✅ merged · D-58, D-59 |
-| T-12 | Naming cleanup | ⬜ |
+| T-12 | Naming cleanup | ✅ merged |
 | T-13 | Layer 3 conformance — see `docs/layer-3-conformance.md` | ⬜ sketch, after T-9 |
 | T-14a | Firstrun coverage-gap disclosure (60-file cap + unsupported languages) | ✅ merged · D-60, D-61 |
 | T-14b | Firstrun cap raised 60→500; async baseline with status lifecycle; remainder disclosed as coverage_gaps | ✅ merged · D-62, D-63, D-64, D-65 |
 | T-14c | True full coverage: checkpoint-resume, rate-limit budgeting, unbounded-with-throttle | ⬜ deferred |
 
-**T-0 → T-4 was the minimum viable repositioning. T-7 is the tentpole deliverable.** OQ-19, OQ-20, T-9, T-14a, T-14b, T-8, T-10 closed. All structural tasks complete. Next: T-3 / T-12. T-14c (true full coverage) deferred — see OQ-23. D-56 + D-57 are the standing guard rails for any future reconciliation extension. D-60 + D-61 govern coverage-gap disclosure and the language-boundary maintenance rule. D-62 + D-63 govern T-14b scope and the which-500 selection invariant. D-64 + D-65 govern the async baseline lifecycle and concurrency model. D-66 is the general principle: sync invariants must be explicitly reconstructed when work goes async. D-67–D-70 govern T-8: two-pass LLM classification (`ClassifyLLMCaps` URL-literal path, `ClassifyWrapperDeps` dep-module path), reclassify-on-next-scan semantics, firstrun nil-contract limitation, and the two-tier T-9 reconciliation model for wrapper caps (gateway declared → explicit match; gateway undeclared → `wrapper_gateway_undeclared`). D-71 governs T-10: on-demand mitigation via `ForCap` single path, `GetCapabilityMetadata` for deterministic lookup, `--at` dropped for v1, golden-file test integrity for violation-path byte identity. T-14b is "bounded + disclosed" not "full coverage" — the claim is "covers up to 500 source files; remainder disclosed as coverage_gaps."
+**T-0 → T-4 was the minimum viable repositioning. T-7 is the tentpole deliverable.** All structural tasks complete; T-12 merged. Deferred: T-13 (Layer 3 conformance), T-14c (true full coverage — see OQ-23). Tier 2 governance UI (sortable table, filter-to-worst) noted as follow-up. D-56 + D-57 are the standing guard rails for any future reconciliation extension. D-60 + D-61 govern coverage-gap disclosure and the language-boundary maintenance rule. D-62 + D-63 govern T-14b scope and the which-500 selection invariant. D-64 + D-65 govern the async baseline lifecycle and concurrency model. D-66 is the general principle: sync invariants must be explicitly reconstructed when work goes async. D-67–D-70 govern T-8: two-pass LLM classification (`ClassifyLLMCaps` URL-literal path, `ClassifyWrapperDeps` dep-module path), reclassify-on-next-scan semantics, firstrun nil-contract limitation, and the two-tier T-9 reconciliation model for wrapper caps (gateway declared → explicit match; gateway undeclared → `wrapper_gateway_undeclared`). D-71 governs T-10: on-demand mitigation via `ForCap` single path, `GetCapabilityMetadata` for deterministic lookup, `--at` dropped for v1, golden-file test integrity for violation-path byte identity. D-72–D-76 govern T-3: honest-per-ecosystem transitive coverage, `GapTransitiveUnanalyzed`, lockfile-transition three-state routing, `IsBaselineSource` predicate, external-format parser pre-validation. D-77 is the unmeasured-≠-absent general principle. D-78 governs the Tier 1 governance UI: three-kind visual hierarchy (SEVERITY/CONTRADICTION/STATUS), batch storage methods, D-64 phantom-clean guard at the surface. T-14b is "bounded + disclosed" not "full coverage" — the claim is "covers up to 500 source files; remainder disclosed as coverage_gaps."
 
 ---
 
@@ -930,3 +1057,6 @@ Errors in prior guidance, kept so nobody re-derives them.
 | 2026-07-28 | T-10 merged. D-71 added. On-demand mitigation for any confirmed capability. `ForCap(ctx, store, repoID, capID) MitigationData` is the single shared resolve+generate path for CLI, API, and future /graph surface. `GetCapabilityMetadata` used for deterministic lookup (first-writer-wins identity fields; stable across scans). `--at` dropped: `capability_metadata` has no per-SHA history, so `--at` cannot be delivered honestly. `buildContextFromCap` (parallel to `buildContext`) sets Rule="" and Reason=""; `buildMarkdown` and `buildGenericMitigation` guard `if ctx.Rule != ""` so the "Contract rule" row is suppressed in cap-path output (violation path unchanged — all real violations have non-empty Rules). `MarkdownFromData(d MitigationData) string` converts structured data to Markdown (used by CLI and API). Golden files generated from pre-refactor `GenerateMitigation` (BBB-1); `TestGenerateMitigations_ViolationGolden` pins violation-path byte identity. `TestGenerateMitigationFromCap_CrossSurface_SnippetIdentical` asserts Snippet appears verbatim in Markdown (BBB-2). New surfaces: `tass mitigate --repo <id> [--json] <cap-id>` CLI; `GET /api/v1/mitigation/{cap_id}?repo_id=<N>` server handler (JSON default, `Accept: text/markdown` for Markdown). 7 new tests. `go test ./...` clean. |
 | 2026-07-28 | T-14b merged. D-62, D-63, D-64, D-65, D-66 added. Async baseline goroutine with atomic claim gate (`ClaimBaseline` UPDATE WHERE last_progress_at IS NULL), progress heartbeat (`BumpBaselineProgress`), sweep-based stale recovery (`SweepStaleBaselines`), and `FinalizeBaseline` single-transaction flip (D-65). Pending row written synchronously before dispatch; `complete` flip strictly after final batch (D-64). Migration 015 (`last_progress_at`). Six reader guards: `BuildCBOM` (BaselineStatus field, scope=baseline_in_progress), `ReconcileWithStore` (error return), `GetUnreviewed` (BaselineInProgress bucket), `GetStats`/`CountPendingScans` (scan_kind='pr' filter), compliance report (PR-only filter), coverage gaps (empty during window). `GetUnreviewed` `PendingInitialScan` query fixed: now excludes repos with ANY baseline scan row (not just verified). `SweepStaleBaselines` format bug fixed: RFC3339 'T' separator replaced with SQLite-compatible space separator (D-65). `memStore` in handler_test.go protected with `sync.RWMutex` (pre-existing race exposed by -race). `collectSourceFilesPaginated` replaces `collectSourceFiles`: maxBaselineFiles=500, progressBatchSize=10. Gap reason string updated to include selection criterion: "first by path order." Scope confirmed: "bounded + disclosed" not "full coverage" (D-62). D-66 added: sync invariants must be explicitly reconstructed when work goes async (general principle, companion to D-41/D-47). T-14c deferred; OQ-23 opened (path-order not priority-order selection). All structural tasks complete; T-8 is next. 18 new tests: 5 concurrency (claim gate, race, sweep live/stale, finalize), 6 during-window readers (CBOM pending/in_progress/complete, reconcile guard×2 states, unreviewed bucket, stats, count, coverage-gaps, compliance). `go test -race ./...` clean. |
 | 2026-07-29 | T-3 merged. Transitive/indirect dep coverage (closes AP-4). D-72 (honest-per-ecosystem coverage), D-73 (`GapTransitiveUnanalyzed` keyed on ecosystem token, not file path), D-74 (three lockfile-transition states: introduced→baselined_unreviewed, deleted→evidence-lapsed, normal→set-diff), D-75 (`IsBaselineSource` predicate; grep found 5 `source='init'` sites not 2; `CRSSeedingNeeded` kept `='init'` as a firstrun-event site), D-76 (new external-format parsers pre-validate before `ScanRemote`, disclose gap on failure — D-19 applied), D-77 (unmeasured ≠ absent general principle, grouped with D-41/D-47/D-66). Migration 016 (`evidence_lapsed_at`). `poetry.lock` + `package-lock.json` parsers. `baselineSourcesSQL` predicate constant. HHH-1 fix: `CRSSeedingNeeded` reverted from predicate to `='init'`. HHH-2 fix: lockfile pre-validation block in pipeline.go and firstrun.go. Only T-12 (naming) remains. |
+| 2026-09-04 | D-79 added. Clarification of gating invariant: exactly two gates (contract violation unconditional, novel_capability opt-in). Prompted by an invariants.md bullet ("never gated") that read the default-case D-6 sentence as the whole rule. Verified against `internal/github/pipeline.go:640-671` (`determineConclusion` priority order) and `cmd/tass/schemas/contract.schema.json:89-92` (block_on enum = `["novel_capability"]`; `contract_violation` absent per D-27). No code change. |
+| 2026-09-04 | D-80…D-85 added (retroactive, WO-01 documentation pass). D-80: BP-1 same-file dedup (merge-into-Locations vs #N suffix; why suffix invalidates manifests). D-81: BP-2 enclosing function (parent-node walk vs cursor scope tracking). D-82: BP-3 cross-file Locations (byID map in scanner.go). D-83: BP-4 LooksLikeEndpoint numeric-prefix gate removed (full label scan). D-84: BP-5 matchGlob DP wildcard crosses `:`. D-85: Locations initialization bug — first-occurrence branch omitted Locations seed; fix is one line (`internal/scanner/ast.go:184`); three existing tests updated; new test `TestASTScanner_SameFileTwoCallsBothLinesInLocations` added. `go test ./internal/scanner/` clean. |
+| 2026-07-30 | Decision log consolidated. delta-7 merged and deleted (D-72–D-77 and changelog row already in canonical). T-12 marked merged. D-78 added: Tier 1 governance UI three-kind visual hierarchy (SEVERITY ⚠/CONTRADICTION ⊘/STATUS ⟳), icon+label enforced for colorblind safety, `unreviewed_merged`+`unanalyzed_reach`+`reverted_present`+baseline-guard rendered worst-first across dashboard stat cards, repo table Governance column, and `/graph` findings section; D-64 phantom-clean guard (pending/in_progress/none+TotalScans==0 suppress numeric zero); three batch storage methods (GetBaselineStatusByInstallation, GetUnreviewedMergedCountByInstallation, GetUnanalyzedReachCountByInstallation). §4 footer updated; Tier 2 UI noted as follow-up. OQ-15 gap explained (promoted to T-14 per 2026-07-24 changelog). OQ-3 flagged stale: reads "deferred out of T-3" but T-3 (D-72–D-76) closed lockfile parsing — consider closing. |

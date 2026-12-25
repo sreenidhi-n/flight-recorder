@@ -24,14 +24,14 @@ func repoRulesDir(t *testing.T) string {
 
 // TestLoadRules_LoadsAll verifies LoadRules loads all expected rules from the repo.
 func TestLoadRules_LoadsAll(t *testing.T) {
-	rules, err := scanner.LoadRules(repoRulesDir(t))
+	res, err := scanner.LoadRules(repoRulesDir(t))
 	if err != nil {
 		t.Fatalf("LoadRules: %v", err)
 	}
 
 	// Verify all three languages are present.
 	for _, lang := range []string{"go", "python", "javascript"} {
-		langRules, ok := rules[lang]
+		langRules, ok := res.Rules[lang]
 		if !ok || len(langRules) == 0 {
 			t.Errorf("language %q: no rules loaded", lang)
 			continue
@@ -41,17 +41,32 @@ func TestLoadRules_LoadsAll(t *testing.T) {
 
 	// Verify total rule count: 5 Go + 8 Python + 3 JS = 16
 	total := 0
-	for _, r := range rules {
+	for _, r := range res.Rules {
 		total += len(r)
 	}
 	if total < 16 {
 		t.Errorf("total rules: got %d, want at least 16", total)
 	}
+
+	// Verify RulesHash is non-empty and stable across two loads.
+	if res.RulesHash == "" {
+		t.Error("RulesHash should not be empty")
+	}
+	if len(res.RulesHash) != 16 {
+		t.Errorf("RulesHash should be 16 chars, got %d: %q", len(res.RulesHash), res.RulesHash)
+	}
+	res2, err := scanner.LoadRules(repoRulesDir(t))
+	if err != nil {
+		t.Fatalf("LoadRules (second): %v", err)
+	}
+	if res.RulesHash != res2.RulesHash {
+		t.Errorf("RulesHash not stable across loads: %q vs %q", res.RulesHash, res2.RulesHash)
+	}
 }
 
 // TestLoadRules_MetaValid verifies all loaded rules have valid metadata.
 func TestLoadRules_MetaValid(t *testing.T) {
-	rules, err := scanner.LoadRules(repoRulesDir(t))
+	res, err := scanner.LoadRules(repoRulesDir(t))
 	if err != nil {
 		t.Fatalf("LoadRules: %v", err)
 	}
@@ -66,7 +81,7 @@ func TestLoadRules_MetaValid(t *testing.T) {
 		contracts.CatLLMExecution: true,
 	}
 
-	for lang, langRules := range rules {
+	for lang, langRules := range res.Rules {
 		for _, r := range langRules {
 			if r.Meta.Confidence <= 0 || r.Meta.Confidence > 1 {
 				t.Errorf("[%s/%s] invalid confidence %f", lang, r.Name, r.Meta.Confidence)

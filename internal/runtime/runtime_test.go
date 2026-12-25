@@ -8,6 +8,7 @@ import (
 
 	"github.com/tass-security/tass/internal/runtime"
 	"github.com/tass-security/tass/internal/runtime/parsers"
+	"github.com/tass-security/tass/pkg/contracts"
 	"github.com/tass-security/tass/pkg/manifest"
 )
 
@@ -187,6 +188,104 @@ func TestFormatJSON_Parseable(t *testing.T) {
 	}
 	if !strings.Contains(string(b), `"endpoints_observed_NOT_in_manifest"`) {
 		t.Errorf("JSON missing drift section")
+	}
+}
+
+// TestExtractNetworkEndpoints_LLMCapWithGateway verifies that an llm_execution cap
+// with a declared Endpoints[] contributes a Pass 1 explicit endpoint (ZZ-1 / D-70).
+// Before this fix, llm_execution caps were excluded from ExtractNetworkEndpoints
+// entirely, making the YY-1 gateway-declared path also fire unanalyzed_reach.
+func TestExtractNetworkEndpoints_LLMCapWithGateway(t *testing.T) {
+	m := &manifest.Manifest{
+		Version: "1",
+		Capabilities: []manifest.ManifestEntry{
+			{
+				ID:        "dep:go:corp/ai/llmclient",
+				Name:      "corp/ai/llmclient",
+				Category:  contracts.CatLLMExecution,
+				Endpoints: []string{"llm-gateway.internal.corp"},
+			},
+		},
+	}
+	eps := runtime.ExtractNetworkEndpoints(m)
+	if len(eps) != 1 {
+		t.Fatalf("want 1 endpoint, got %d (llm_execution cap with gateway must be extracted)", len(eps))
+	}
+	if eps[0].Pattern != "llm-gateway.internal.corp" {
+		t.Errorf("want pattern=llm-gateway.internal.corp, got %q", eps[0].Pattern)
+	}
+	if eps[0].MatchSource != "explicit" {
+		t.Errorf("want match_source=explicit, got %q", eps[0].MatchSource)
+	}
+}
+
+// TestExtractNetworkEndpoints_LLMCapNoGateway_NotExtracted verifies that an
+// llm_execution cap with no Endpoints[] contributes nothing — Pass 2 scraper is
+// skipped because dep cap names are module paths, not hostnames (ZZ-1 / D-70).
+func TestExtractNetworkEndpoints_LLMCapNoGateway_NotExtracted(t *testing.T) {
+	m := &manifest.Manifest{
+		Version: "1",
+		Capabilities: []manifest.ManifestEntry{
+			{
+				ID:       "dep:go:corp/ai/llmclient",
+				Name:     "corp/ai/llmclient",
+				Category: contracts.CatLLMExecution,
+				// No Endpoints — no gateway declared.
+			},
+		},
+	}
+	eps := runtime.ExtractNetworkEndpoints(m)
+	if len(eps) != 0 {
+		t.Errorf("want 0 endpoints (no gateway declared; module path is not a hostname), got %d: %v", len(eps), eps)
+	}
+}
+
+// TestHasUndeclaredWrapperCaps tests the sentinel that triggers the
+// wrapper_gateway_undeclared downgrade in reconciliation (ZZ-1 / D-70).
+func TestHasUndeclaredWrapperCaps(t *testing.T) {
+	cases := []struct {
+		name string
+		caps []manifest.ManifestEntry
+		want bool
+	}{
+		{
+			name: "no_llm_caps",
+			caps: []manifest.ManifestEntry{
+				{ID: "net", Category: contracts.CatNetworkAccess, Endpoints: []string{"api.stripe.com"}},
+			},
+			want: false,
+		},
+		{
+			name: "llm_cap_with_gateway",
+			caps: []manifest.ManifestEntry{
+				{ID: "dep", Category: contracts.CatLLMExecution, Endpoints: []string{"llm-gateway.corp"}},
+			},
+			want: false,
+		},
+		{
+			name: "llm_cap_no_gateway",
+			caps: []manifest.ManifestEntry{
+				{ID: "dep", Category: contracts.CatLLMExecution},
+			},
+			want: true,
+		},
+		{
+			name: "mixed_one_undeclared",
+			caps: []manifest.ManifestEntry{
+				{ID: "dep-a", Category: contracts.CatLLMExecution, Endpoints: []string{"gw.corp"}},
+				{ID: "dep-b", Category: contracts.CatLLMExecution}, // no gateway
+			},
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &manifest.Manifest{Version: "1", Capabilities: tc.caps}
+			got := runtime.HasUndeclaredWrapperCaps(m)
+			if got != tc.want {
+				t.Errorf("HasUndeclaredWrapperCaps: got %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

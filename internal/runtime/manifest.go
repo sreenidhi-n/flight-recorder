@@ -11,10 +11,11 @@ import (
 
 // ManifestEndpoint is a hostname pattern extracted from a manifest entry.
 type ManifestEndpoint struct {
-	Pattern  string                `json:"pattern"`
-	CapID    string                `json:"cap_id"`
-	CapName  string                `json:"cap_name"`
-	Category contracts.CapCategory `json:"category"`
+	Pattern     string                `json:"pattern"`
+	CapID       string                `json:"cap_id"`
+	CapName     string                `json:"cap_name"`
+	Category    contracts.CapCategory `json:"category"`
+	MatchSource string                `json:"match_source"` // "explicit" | "scraped" (LL-4 / AP-5)
 }
 
 // hostnameRe matches hostnames (including wildcards) embedded in free-form text.
@@ -26,32 +27,92 @@ var hostnameRe = regexp.MustCompile(
 var urlSchemeRe = regexp.MustCompile(`^https?://`)
 
 // ExtractNetworkEndpoints returns all hostname patterns found in the manifest
-// entries with category network_access or external_api.
-// Patterns are extracted from: RawEvidence, Name, and the Note field.
+// entries with category network_access, external_api, or llm_execution.
+//
+// Two-pass strategy (AP-5 / LL-4):
+//   - Pass 1: explicit Endpoints[] field (post-T-9 caps). MatchSource = "explicit".
+//     Applies to network_access, external_api, and llm_execution (gateway-declared
+//     wrapper caps — ZZ-1 / D-70).
+//   - Pass 2: scraper fallback on Name + Note (pre-T-9 caps with no Endpoints[]).
+//     MatchSource = "scraped". Only runs when Endpoints[] is empty for that entry.
+//     Skipped for llm_execution caps — dep cap names are module paths, not hostnames.
 func ExtractNetworkEndpoints(m *manifest.Manifest) []ManifestEndpoint {
 	var out []ManifestEndpoint
 	seen := make(map[string]bool)
 
 	for _, entry := range m.Capabilities {
-		if entry.Category != contracts.CatNetworkAccess && entry.Category != contracts.CatExternalAPI {
+		isLLM := entry.Category == contracts.CatLLMExecution
+		if entry.Category != contracts.CatNetworkAccess && entry.Category != contracts.CatExternalAPI && !isLLM {
 			continue
 		}
-		patterns := hostnamesFromEntry(entry)
-		for _, p := range patterns {
+
+		// Pass 1: explicit Endpoints[] field.
+		if len(entry.Endpoints) > 0 {
+			for _, ep := range entry.Endpoints {
+				ep = strings.ToLower(strings.TrimSpace(ep))
+				// Strip URL scheme so patterns are plain hostnames.
+				ep = urlSchemeRe.ReplaceAllString(ep, "")
+				if idx := strings.IndexByte(ep, '/'); idx != -1 {
+					ep = ep[:idx]
+				}
+				if ep == "" {
+					continue
+				}
+				key := entry.ID + "|" + ep
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				out = append(out, ManifestEndpoint{
+					Pattern:     ep,
+					CapID:       entry.ID,
+					CapName:     entry.Name,
+					Category:    entry.Category,
+					MatchSource: "explicit",
+				})
+			}
+			continue // skip scraper for this entry
+		}
+
+		// Pass 2: scraper fallback (pre-T-9 network_access / external_api caps only).
+		// LLM wrapper dep caps have no Endpoints[] when the gateway is undeclared;
+		// their Name is a module path ("corp/ai/llmclient"), not a hostname — scraping
+		// produces nothing useful, so skip Pass 2 for them entirely.
+		if isLLM {
+			continue
+		}
+		for _, p := range hostnamesFromEntry(entry) {
 			key := entry.ID + "|" + p
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
 			out = append(out, ManifestEndpoint{
-				Pattern:  p,
-				CapID:    entry.ID,
-				CapName:  entry.Name,
-				Category: entry.Category,
+				Pattern:     p,
+				CapID:       entry.ID,
+				CapName:     entry.Name,
+				Category:    entry.Category,
+				MatchSource: "scraped",
 			})
 		}
 	}
 	return out
+}
+
+// HasUndeclaredWrapperCaps reports whether the manifest contains any llm_execution
+// capability with no declared endpoints. When true, reconciliation cannot attribute
+// egress to a specific wrapper's gateway and emits wrapper_gateway_undeclared instead
+// of unanalyzed_reach for unmatched traffic (ZZ-1 / D-70).
+func HasUndeclaredWrapperCaps(m *manifest.Manifest) bool {
+	if m == nil {
+		return false
+	}
+	for _, entry := range m.Capabilities {
+		if entry.Category == contracts.CatLLMExecution && len(entry.Endpoints) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func hostnamesFromEntry(entry manifest.ManifestEntry) []string {

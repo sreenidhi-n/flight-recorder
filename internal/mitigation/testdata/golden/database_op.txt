@@ -1,0 +1,43 @@
+#### Suggested Mitigation: SQL Grant — least-privilege database access
+
+| Field | Value |
+|-------|-------|
+| **Capability** | `db.Exec (DELETE)` |
+| **ID** | `ast:go:database/sql:DB.Exec` |
+| **Detected at** | `repo/users.go:55` |
+| **Contract rule** | `forbidden` |
+| **Reason** | category "database_operation" is forbidden |
+
+```sql
+-- ============================================================
+-- TASS Mitigation: least-privilege database access
+-- Capability : db.Exec (DELETE) (ast:go:database/sql:DB.Exec)
+-- Detected at: repo/users.go:55
+-- Reason     : category "database_operation" is forbidden
+-- ============================================================
+
+-- Step 1: Revoke all existing privileges on the relevant tables.
+-- Replace <schema> and <table> with your actual schema/table names.
+REVOKE ALL PRIVILEGES
+  ON ALL TABLES IN SCHEMA <schema>
+  FROM <app_user>;
+
+-- Step 2: Grant only the minimum required access.
+-- Start with SELECT; add INSERT/UPDATE only if explicitly required.
+GRANT SELECT
+  ON <schema>.<table>
+  TO <app_user>;
+
+-- Uncomment only the operations your application genuinely needs:
+-- GRANT INSERT ON <schema>.<table> TO <app_user>;
+-- GRANT UPDATE ON <schema>.<table> TO <app_user>;
+
+-- Never grant DELETE, TRUNCATE, DROP, or ALTER unless a documented
+-- security review explicitly approves it.
+
+-- Step 3 (PostgreSQL): Verify effective permissions.
+-- SELECT grantee, privilege_type FROM information_schema.role_table_grants
+--   WHERE table_name = '<table>';
+```
+
+> ⚠️ This snippet is a generated starting point. Review and adapt it for your specific infrastructure before applying.

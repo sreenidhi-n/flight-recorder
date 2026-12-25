@@ -21,15 +21,17 @@ import (
 )
 
 // runScan implements `tass scan`. Returns (exitCode, error):
-//   - (0, nil)  → no novel capabilities detected
-//   - (1, nil)  → novel capabilities found (expected — this is the signal)
+//   - (0, nil)  → clean, or novel-but-permitted (no --strict)
+//   - (1, nil)  → novel capabilities present and --strict is set
 //   - (1, err)  → operational failure
+//   - (2, nil)  → contract violation (hard block — distinct from exit 1)
 func runScan(args []string) (int, error) {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	base := fs.String("base", "main", "base branch to diff against")
 	format := fs.String("format", "text", "output format: text or json")
 	rulesDir := fs.String("rules-dir", "./rules", "path to rules directory")
 	path := fs.String("path", ".", "path to repo root")
+	strict := fs.Bool("strict", false, "exit 1 on any novel capability (default: exit 0, novel-but-permitted)")
 	ci := fs.Bool("ci", false, "emit GitHub Actions annotations (::warning::) alongside output")
 	exportTo := fs.String("export-to", "", "send results to a TASS server URL (e.g. https://tass-test.fly.dev/api/import)")
 	exportToken := fs.String("token", "", "API token for --export-to (or set TASS_IMPORT_TOKEN env var)")
@@ -205,7 +207,12 @@ func runScan(args []string) (int, error) {
 		}
 	}
 
-	return 1, nil
+	// Exit 1 only when --strict is set; otherwise novel-but-permitted exits 0 (I-7/D-6).
+	// Exit 2 is reserved for contract violations (returned earlier in this function).
+	if *strict {
+		return 1, nil
+	}
+	return 0, nil
 }
 
 // exportResults POSTs novel capabilities to a hosted TASS server and returns

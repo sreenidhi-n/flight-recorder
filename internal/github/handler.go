@@ -17,17 +17,11 @@ type ScanRequest struct {
 	InstallationID int64
 	RepoID         int64
 	RepoFullName   string
-	PRNumber       int
-	HeadSHA        string
-	BaseSHA        string
-	HeadBranch     string
-	BaseBranch     string
-	// PRAuthorLogin is the GitHub login of the PR opener (pull_request.user.login).
-	// Used by the AI-signature detection heuristic.
-	PRAuthorLogin string
-	// PRLinesChanged is additions + deletions from the PR payload.
-	// Used as the velocity signal input in AI detection.
-	PRLinesChanged int
+	PRNumber   int
+	HeadSHA    string
+	BaseSHA    string
+	HeadBranch string
+	BaseBranch string
 }
 
 // ScanFunc is the callback invoked (in a goroutine) when a PR needs scanning.
@@ -41,6 +35,7 @@ type Handler struct {
 	onScan       ScanFunc
 	firstRun     *FirstRunPipeline    // nil if not configured
 	slashHandler *SlashCommandHandler // nil if not configured
+	verifier     *Verifier            // nil if not configured; used for merge snapshots
 }
 
 // NewHandler constructs a webhook handler.
@@ -49,6 +44,13 @@ type Handler struct {
 // Pass nil for either to disable that feature.
 func NewHandler(app *App, store storage.Store, onScan ScanFunc) *Handler {
 	return &Handler{app: app, store: store, onScan: onScan}
+}
+
+// WithVerifier attaches a Verifier so the handler can build manifest snapshots
+// when a PR merges with undecided caps (post-T-4 partial-review merges).
+func (h *Handler) WithVerifier(v *Verifier) *Handler {
+	h.verifier = v
+	return h
 }
 
 // WithFirstRun attaches a FirstRunPipeline to the handler.
@@ -117,8 +119,29 @@ func (h *Handler) handlePullRequest(ctx context.Context, body []byte, deliveryID
 		return
 	}
 
-	// Only act on opened and synchronize (new commits pushed to the PR)
-	if event.Action != "opened" && event.Action != "synchronize" {
+	switch event.Action {
+	case "opened", "synchronize":
+		// fall through to scan logic below
+
+	case "closed":
+		if event.PullRequest.Merged {
+			if err := h.store.UpdateScanMerged(ctx, event.Repository.ID, event.Number); err != nil {
+				slog.Error("webhook: mark PR merged", "repo", event.Repository.FullName,
+					"pr", event.Number, "error", err)
+			} else {
+				slog.Info("webhook: PR merged — decisions promoted to known set",
+					"repo", event.Repository.FullName, "pr", event.Number)
+				// Synchronous — must run AFTER UpdateScanMerged commits so that
+				// GetKnownCapIDs sees pr_merged=1 and routes decided caps through
+				// branches 1/2 rather than branch 4. A goroutine here would race.
+				if h.verifier != nil {
+					h.verifier.BuildMergeSnapshot(ctx, event.Repository.ID, event.Number)
+				}
+			}
+		}
+		return
+
+	default:
 		slog.Debug("webhook: ignoring pull_request action", "action", event.Action)
 		return
 	}
@@ -151,10 +174,8 @@ func (h *Handler) handlePullRequest(ctx context.Context, body []byte, deliveryID
 		PRNumber:       event.Number,
 		HeadSHA:        event.PullRequest.Head.SHA,
 		BaseSHA:        event.PullRequest.Base.SHA,
-		HeadBranch:     event.PullRequest.Head.Ref,
-		BaseBranch:     event.PullRequest.Base.Ref,
-		PRAuthorLogin:  event.PullRequest.User.Login,
-		PRLinesChanged: event.PullRequest.Additions + event.PullRequest.Deletions,
+		HeadBranch: event.PullRequest.Head.Ref,
+		BaseBranch: event.PullRequest.Base.Ref,
 	}
 	h.onScan(ctx, req)
 }
@@ -188,7 +209,13 @@ func (h *Handler) handleInstallation(ctx context.Context, body []byte, deliveryI
 		h.detectAndStoreSoloMode(ctx, event.Installation.ID, event.Repositories)
 
 		if h.firstRun != nil && len(event.Repositories) > 0 {
-			h.firstRun.Run(ctx, event.Installation.ID, event.Repositories)
+			for _, repo := range event.Repositories {
+				if err := h.firstRun.SetupRepo(ctx, event.Installation.ID, repo); err != nil {
+					slog.Error("firstrun: setup repo", "repo", repo.FullName, "error", err)
+					continue
+				}
+				h.firstRun.DispatchBaseline(event.Installation.ID, repo)
+			}
 		}
 
 	case "deleted":

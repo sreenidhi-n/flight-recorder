@@ -69,6 +69,33 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
+	case "fuzz-stub":
+		if err := runFuzzStub(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "mitigate":
+		if err := runMitigate(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "export-cbom":
+		if err := runExportCBOM(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "reconcile":
+		code, err := runReconcile(os.Args[2:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		}
+		os.Exit(code)
+	case "ingest":
+		code, err := runIngest(os.Args[2:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		}
+		os.Exit(code)
 	default:
 		fmt.Fprintf(os.Stderr, "tass: unknown command %q\n", os.Args[1])
 		printUsage()
@@ -87,6 +114,11 @@ Commands:
   serve       Start the TASS web server (production)
   seed        Insert realistic demo data into the SQLite database
   verify-runtime  Diff a log file against the manifest to detect runtime drift
+  fuzz-stub   Generate a Go fuzz harness for a capability by ID
+  mitigate    Generate IaC/IAM mitigation guidance for a capability by ID
+  export-cbom Export the Capability Bill of Materials for a repository to stdout
+  reconcile   Compare observed network egress against the TASS authorization state
+  ingest      Ingest external security scanner findings (claude-security)
   spec        Print the implemented Capability Manifest Spec version
   validate-manifest  Validate a tass.manifest.yaml or tass.contract.yaml against the schema
   version     Print version and exit

@@ -32,7 +32,7 @@ type verifyResponse struct {
 	OK                bool   `json:"ok"`
 	ScanID            string `json:"scan_id"`
 	AllDecided        bool   `json:"all_decided"`
-	ManifestCommitted bool   `json:"manifest_committed,omitempty"`
+	ManifestSnapshotted bool  `json:"manifest_snapshotted,omitempty"`
 	CheckUpdated      bool   `json:"check_updated,omitempty"`
 	Error             string `json:"error,omitempty"`
 }
@@ -91,7 +91,7 @@ func (h *VerifyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		OK:                true,
 		ScanID:            result.ScanID,
 		AllDecided:        result.AllDecided,
-		ManifestCommitted: result.ManifestCommitted,
+		ManifestSnapshotted: result.ManifestSnapshotted,
 		CheckUpdated:      result.CheckUpdated,
 	})
 }

@@ -175,14 +175,19 @@ func TestGraphPage_FullLoad(t *testing.T) {
 	if !strings.Contains(body, "Capability Graph") {
 		t.Error("expected page title 'Capability Graph'")
 	}
-	if !strings.Contains(body, "stripe-go") {
-		t.Error("expected capability 'stripe-go' in full page")
+	// Full-page defaults to blast view: check for SVG and repo labels
+	if !strings.Contains(body, "<svg") {
+		t.Error("full page blast view must contain an SVG")
 	}
 	if !strings.Contains(body, "testorg/alpha") {
-		t.Error("expected repo 'testorg/alpha' in table")
+		t.Error("expected repo 'testorg/alpha' in blast view")
 	}
 	if !strings.Contains(body, "testorg/beta") {
-		t.Error("expected repo 'testorg/beta' in table")
+		t.Error("expected repo 'testorg/beta' in blast view")
+	}
+	// Capability detail list below SVG must show cap names
+	if !strings.Contains(body, "stripe-go") {
+		t.Error("expected capability 'stripe-go' in blast view detail list")
 	}
 }
 
@@ -567,12 +572,12 @@ func TestGraphPage_BlastRadiusView(t *testing.T) {
 	if !strings.Contains(body, "</svg>") {
 		t.Error("blast radius SVG must be closed")
 	}
-	// SVG must have <circle> nodes and <line> edges
+	// SVG must have <circle> nodes and <path> bezier arcs
 	if !strings.Contains(body, "<circle") {
 		t.Error("SVG must contain circle nodes")
 	}
-	if !strings.Contains(body, "<line") {
-		t.Error("SVG must contain line edges")
+	if !strings.Contains(body, "<path") {
+		t.Error("SVG must contain bezier arc paths")
 	}
 	// Repo labels must appear
 	if !strings.Contains(body, "testorg/alpha") {
@@ -581,9 +586,9 @@ func TestGraphPage_BlastRadiusView(t *testing.T) {
 	if !strings.Contains(body, "testorg/beta") {
 		t.Error("blast radius SVG must label the testorg/beta repo node")
 	}
-	// Must NOT include the table header
-	if strings.Contains(body, "<thead>") {
-		t.Error("blast radius view must not render the capabilities table")
+	// Capability detail list below SVG must show confirmed cap names
+	if !strings.Contains(body, "stripe-go") {
+		t.Error("blast radius view must show capability 'stripe-go' in detail list")
 	}
 }
 

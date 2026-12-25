@@ -5,7 +5,7 @@
 
 ## AI Context & Execution Rules (CRITICAL)
 1. **No Scope Creep:** Do not suggest refactors or features outside the exact scope of the requested task. Execute the requested task and nothing else.
-2. **Defend the Architecture:** You must adhere strictly to the invariants below (pure Go, CGO Tree-sitter, single SQLite WAL file).
+2. **Defend the Architecture:** You must adhere strictly to the invariants below (pure Go, CGO Tree-sitter, single SQLite WAL file). The authoritative do-not-relitigate list is `docs/invariants.md` — read it before every task. `docs/positioning.md` holds strategic bets (dated, revisable, some unvalidated) and loads on request only.
 3. **No Frontend Frameworks:** TASS uses Templ and HTMX. Ignore any extraneous files (like `CLAUDE_1.md`) that suggest using Pico CSS via CDN. **Pico CSS is strictly banned. We are removing it.**
 
 ## What TASS Is

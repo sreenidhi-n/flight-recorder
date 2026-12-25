@@ -7,18 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/tass-security/tass/pkg/contracts"
 )
 
-const checkName = "TASS Security Scan"
-
-// checkNameRedTeam is the name of the hard-blocking fuzz-coverage check run.
-// A separate check run is used so it is displayed independently in the GitHub
-// PR check suite and can be required as a branch protection rule.
-const checkNameRedTeam = "TASS: Dynamic Red-Team"
+const checkName = "TASS: Capability Review"
 
 // CheckConclusion is the final conclusion of a check run.
 type CheckConclusion string
@@ -83,11 +77,20 @@ func (a *App) UpdateCheckRun(ctx context.Context, token, owner, repo string, che
 	return nil
 }
 
-// CheckSummary builds the title and summary for a completed check run.
-func CheckSummary(novelCount int, scanID, baseURL string) (title, summary string) {
+// CheckSummary builds the title and summary for successful or action_required
+// check run conclusions (no policy/operational failure). gaps, if non-empty,
+// are appended to the summary as a disclosure notice.
+//
+// blocking should be true only when block_on: [novel_capability] is set AND
+// novel caps are present; the title then reads "need verification" (blocking)
+// rather than "recorded — review on TASS" (non-blocking, D-6 / I-7).
+func CheckSummary(novelCount int, scanID, baseURL string, blocking bool, gaps []contracts.CoverageGap) (title, summary string) {
 	if novelCount == 0 {
 		title = "No new capabilities detected"
 		summary = "TASS scanned this PR and found no new capabilities. All clear!"
+		if len(gaps) > 0 {
+			summary += fmt.Sprintf("\n\n⚠️ %d file(s) could not be scanned — see PR comment for details.", len(gaps))
+		}
 		return
 	}
 
@@ -95,95 +98,43 @@ func CheckSummary(novelCount int, scanID, baseURL string) (title, summary string
 	if novelCount != 1 {
 		plural = "capabilities"
 	}
-	title = fmt.Sprintf("%d new %s need verification", novelCount, plural)
+	if blocking {
+		title = fmt.Sprintf("%d new %s need verification", novelCount, plural)
+	} else {
+		title = fmt.Sprintf("%d new %s recorded — review on TASS", novelCount, plural)
+	}
 	summary = fmt.Sprintf(
 		"%d new %s detected in this PR.\n\n**[Review & Verify on TASS](%s/verify/%s)**",
 		novelCount, plural, baseURL, scanID,
 	)
+	if len(gaps) > 0 {
+		summary += fmt.Sprintf("\n\n⚠️ %d file(s) could not be scanned — see PR comment for details.", len(gaps))
+	}
 	return
 }
 
-// CreateRedTeamCheckRun creates the "TASS: Dynamic Red-Team" check run in
-// "in_progress" state. Call this at the start of the pipeline (alongside the
-// main TASS check run) so the PR shows the check immediately.
-func (a *App) CreateRedTeamCheckRun(ctx context.Context, token, owner, repo, headSHA string) (int64, error) {
-	payload := map[string]any{
-		"name":       checkNameRedTeam,
-		"head_sha":   headSHA,
-		"status":     "in_progress",
-		"started_at": time.Now().UTC().Format(time.RFC3339),
-		"output": map[string]any{
-			"title":   "Checking fuzz test coverage...",
-			"summary": "TASS is verifying that high-risk capabilities have corresponding fuzz tests.",
-		},
+// PolicyFailureTitle returns the check run title for a contract violation conclusion.
+// Makes the failure category unambiguous at a glance: someone seeing red must
+// know immediately whether to edit code or re-run (I-7 / L-2).
+func PolicyFailureTitle(violationCount int) string {
+	plural := "violation"
+	if violationCount != 1 {
+		plural = "violations"
 	}
-	body, err := a.apiPost(ctx, token,
-		fmt.Sprintf("%s/repos/%s/%s/check-runs", a.base(), owner, repo),
-		payload)
-	if err != nil {
-		return 0, fmt.Errorf("create red-team check run: %w", err)
-	}
-	var result struct {
-		ID int64 `json:"id"`
-	}
-	if err := json.Unmarshal(body, &result); err != nil {
-		return 0, fmt.Errorf("parse red-team check run response: %w", err)
-	}
-	return result.ID, nil
+	return fmt.Sprintf("Policy block: %d contract %s — edit tass.contract.yaml to resolve", violationCount, plural)
 }
 
-// UpdateRedTeamCheckRun marks the "TASS: Dynamic Red-Team" check run as
-// completed. If any of the supplied capabilities have RequiresFuzzing=true the
-// conclusion is action_required (blocking), otherwise success.
-func (a *App) UpdateRedTeamCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, unfuzzed []contracts.Capability) error {
-	var conclusion CheckConclusion
-	var title, summary string
-
-	if len(unfuzzed) == 0 {
-		conclusion = ConclusionSuccess
-		title = "All high-risk capabilities have fuzz tests ✓"
-		summary = "No missing fuzz stubs detected for `database_operation`, `external_api`, or `llm_execution` capabilities."
-	} else {
-		conclusion = ConclusionActionRequired
-		plural := "capability"
-		if len(unfuzzed) > 1 {
-			plural = "capabilities"
-		}
-		title = fmt.Sprintf("%d %s require fuzz tests", len(unfuzzed), plural)
-
-		var sb strings.Builder
-		sb.WriteString("### ❌ Missing Fuzz Tests\n\n")
-		sb.WriteString("The following high-risk capabilities were detected but have no `FuzzX` function " +
-			"in the adjacent `_test.go` file. Add fuzz tests or run `tass gen-fuzz <capability-id>` " +
-			"to generate a starter harness.\n\n")
-		sb.WriteString("| Capability | Category | Location |\n")
-		sb.WriteString("|---|---|---|\n")
-		for _, cap := range unfuzzed {
-			loc := cap.Location.File
-			if cap.Location.Line > 0 {
-				loc = fmt.Sprintf("%s:%d", cap.Location.File, cap.Location.Line)
-			}
-			sb.WriteString(fmt.Sprintf("| `%s` | `%s` | `%s` |\n",
-				cap.Name, cap.Category, loc))
-		}
-		sb.WriteString("\n> **This check blocks merging.** Add the required fuzz tests and re-push to clear it.\n")
-		summary = sb.String()
+// OperationalFailureTitle returns the check run title for an operational failure.
+// kind must be "stale_sha" or "coverage"; any other value uses a generic message.
+func OperationalFailureTitle(kind string) string {
+	switch kind {
+	case "stale_sha":
+		return "Scan incomplete — stale base SHA detected (push to re-run)"
+	case "coverage":
+		return "Scan incomplete — insufficient file coverage (push to re-run)"
+	default:
+		return "Scan incomplete — operational error (push to re-run)"
 	}
-
-	payload := map[string]any{
-		"status":       "completed",
-		"conclusion":   string(conclusion),
-		"completed_at": time.Now().UTC().Format(time.RFC3339),
-		"output": map[string]any{
-			"title":   title,
-			"summary": summary,
-		},
-	}
-	url := fmt.Sprintf("%s/repos/%s/%s/check-runs/%d", a.base(), owner, repo, checkRunID)
-	if _, err := a.apiPatch(ctx, token, url, payload); err != nil {
-		return fmt.Errorf("update red-team check run %d: %w", checkRunID, err)
-	}
-	return nil
 }
 
 // --- HTTP helpers ---

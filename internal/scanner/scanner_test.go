@@ -184,6 +184,47 @@ require github.com/go-chi/chi/v5 v5.0.11
 	}
 }
 
+// TestScanDiff_BadBaseRef verifies that ScanDiff returns an error when the
+// base ref is invalid, rather than silently treating every capability in the
+// changed files as novel.
+//
+// This is the integration-level acceptance test for the validateRef call that
+// was hoisted into ScanDiff. Prior to T-1, a bad base ref produced (result, nil)
+// with an empty base capability set — every capability became a false novel finding.
+// After T-1, it produces (nil, error) immediately.
+func TestScanDiff_BadBaseRef(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepoForScanner(t, dir)
+
+	writeFile(t, filepath.Join(dir, "go.mod"), `module github.com/example/test
+
+go 1.22
+
+require github.com/go-chi/chi/v5 v5.0.11
+`)
+	gitRun(t, dir, "add", "go.mod")
+	gitRun(t, dir, "commit", "-m", "initial")
+
+	// Modify the file so there is at least one changed file for ScanDiff to enumerate.
+	writeFile(t, filepath.Join(dir, "go.mod"), `module github.com/example/test
+
+go 1.22
+
+require (
+	github.com/go-chi/chi/v5 v5.0.11
+	github.com/stripe/stripe-go/v76 v76.3.0
+)
+`)
+	gitRun(t, dir, "add", "go.mod")
+	gitRun(t, dir, "commit", "-m", "add stripe")
+
+	s := scanner.New(scanner.DefaultRegistry, nil)
+	_, err := s.ScanDiff(dir, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+	if err == nil {
+		t.Fatal("ScanDiff with an invalid base ref must return an error, got nil")
+	}
+}
+
 // --- helpers ---
 
 func initGitRepoForScanner(t *testing.T, dir string) {

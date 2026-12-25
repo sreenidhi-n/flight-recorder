@@ -1,0 +1,11 @@
+#### Suggested Mitigation: review added capability
+
+| Field | Value |
+|-------|-------|
+| **Capability** | `github.com/stripe/stripe-go/v76` |
+| **ID** | `dep:go:github.com/stripe/stripe-go/v76` |
+| **Detected at** | `go.mod:14` |
+| **Contract rule** | `forbidden` |
+| **Reason** | category "external_dependency" is forbidden |
+
+No IaC template is defined for category `external_dependency`. Review the capability manually and update `tass.contract.yaml` with an explicit `allowed` or `forbidden` rule to prevent future drift.

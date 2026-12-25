@@ -59,6 +59,18 @@ type Config struct {
 	APIBaseURL     string // optional: override API base for testing
 }
 
+// NewAppWithBase creates a minimal App with a custom API base URL.
+// The private key is nil — only endpoints that do not require JWT (i.e. those
+// that accept a pre-obtained installation token) can be called on this App.
+// Intended for tests that mock the GitHub API with httptest.Server.
+func NewAppWithBase(appID int64, apiBase string) *App {
+	return &App{
+		AppID:   appID,
+		apiBase: apiBase,
+		tokens:  make(map[int64]*cachedToken),
+	}
+}
+
 // NewApp constructs a GitHub App from config, loading and parsing the RSA private key.
 func NewApp(cfg Config) (*App, error) {
 	keyData, err := os.ReadFile(cfg.PrivateKeyPath)

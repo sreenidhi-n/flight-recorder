@@ -403,6 +403,9 @@ func TestStatsScoping(t *testing.T) {
 		Capabilities: nil, Status: storage.StatusPending,
 	})
 
+	// T-15: mark repo 10 scans as merged so decisions count in stats.
+	_ = s.UpdateScanMerged(ctx, 10, 1)
+
 	// Decisions for repo 10 scans
 	_ = s.SaveDecision(ctx, storage.VerificationDecision{
 		ID: "dec-a", ScanID: "r10-s1", CapabilityID: "cap-x",
@@ -442,5 +445,214 @@ func TestStatsScoping(t *testing.T) {
 	}
 	if stats20.ConfirmCount != 0 {
 		t.Errorf("repo20 confirm_count should be 0, got %d", stats20.ConfirmCount)
+	}
+}
+
+// --- OQ-19 tests ---
+
+// TestCRSSeedingNeeded_BaselineFlipsBranch verifies that after SaveBaselineScan,
+// CRSSeedingNeeded returns hasScans=true (was false) while hasInitRows stays true.
+// The caller's outcome is the same (no seeding needed) but via a different branch (D-52).
+func TestCRSSeedingNeeded_BaselineFlipsBranch(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	installID, repoID := setupRepoAndInstallation(t, s)
+
+	// Pre-seed CRS init rows (simulates PopulateCRS("init") from firstrun).
+	_ = s.SeedCRSInit(ctx, repoID, []storage.CRSSeedEntry{
+		{CapID: "cap-a", Name: "CapA", Category: "external_dependency", DetectionLayer: "dependency", Confidence: 1.0},
+	}, time.Now().UTC())
+
+	// Before baseline scan: no scan_results rows exist.
+	hasScans, hasInit, err := s.CRSSeedingNeeded(ctx, repoID)
+	if err != nil {
+		t.Fatalf("CRSSeedingNeeded (pre): %v", err)
+	}
+	if hasScans {
+		t.Error("pre-baseline: hasScans must be false — no scan record written yet")
+	}
+	if !hasInit {
+		t.Error("pre-baseline: hasInit must be true — CRS init rows were seeded")
+	}
+
+	// Write baseline scan (OQ-19 fix).
+	if err := s.SaveBaselineScan(ctx, storage.ScanResult{
+		ID: fmt.Sprintf("scan-init-%d", repoID), RepoID: repoID, InstallationID: installID,
+		HeadBranch: "main", CommitSHA: "sha-init", ScannedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("SaveBaselineScan: %v", err)
+	}
+
+	// After baseline scan: hasScans flips to true; hasInit unchanged.
+	hasScans, hasInit, err = s.CRSSeedingNeeded(ctx, repoID)
+	if err != nil {
+		t.Fatalf("CRSSeedingNeeded (post): %v", err)
+	}
+	if !hasScans {
+		t.Error("post-baseline: hasScans must be true — baseline scan row exists")
+	}
+	if !hasInit {
+		t.Error("post-baseline: hasInit must still be true — CRS init rows unchanged")
+	}
+}
+
+// TestSaveBaselineScan_ReInitNoOp verifies that a second SaveBaselineScan call for
+// the same repo is silently ignored (INSERT OR IGNORE + partial unique index, D-52/KK-2).
+func TestSaveBaselineScan_ReInitNoOp(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	installID, repoID := setupRepoAndInstallation(t, s)
+
+	scan := storage.ScanResult{
+		ID: fmt.Sprintf("scan-init-%d", repoID), RepoID: repoID, InstallationID: installID,
+		HeadBranch: "main", CommitSHA: "sha-v1", ScannedAt: time.Now().UTC(),
+	}
+
+	if err := s.SaveBaselineScan(ctx, scan); err != nil {
+		t.Fatalf("first SaveBaselineScan: %v", err)
+	}
+	// Second call (re-init) must not error and must not write a second row.
+	scan.CommitSHA = "sha-v2"
+	if err := s.SaveBaselineScan(ctx, scan); err != nil {
+		t.Fatalf("second SaveBaselineScan (re-init): %v", err)
+	}
+
+	var count int
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM scan_results WHERE repo_id = ? AND scan_kind = 'baseline'`, repoID,
+	).Scan(&count); err != nil {
+		t.Fatalf("count baseline scans: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("re-init no-op: want 1 baseline row, got %d", count)
+	}
+
+	// The original commit SHA must be preserved (OR IGNORE keeps the first row).
+	var storedSHA string
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT commit_sha FROM scan_results WHERE repo_id = ? AND scan_kind = 'baseline'`, repoID,
+	).Scan(&storedSHA); err != nil {
+		t.Fatalf("read baseline commit_sha: %v", err)
+	}
+	if storedSHA != "sha-v1" {
+		t.Errorf("re-init must preserve original SHA; got %q, want sha-v1 (KK-2)", storedSHA)
+	}
+}
+
+// TestSaveScan_DuplicateErrors verifies that SaveScan uses a plain INSERT (not OR IGNORE),
+// so a duplicate scan ID returns an error. This guards the PR path: OR IGNORE would
+// silently preserve a broken first row on retry (KK-1).
+func TestSaveScan_DuplicateErrors(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	_, repoID := setupRepoAndInstallation(t, s)
+
+	scan := storage.ScanResult{
+		ID: "scan-dup", RepoID: repoID, PRNumber: 1,
+		CommitSHA: "sha-a", BaseSHA: "base",
+		ScannedAt: time.Now().UTC(), Status: storage.StatusPending,
+	}
+	if err := s.SaveScan(ctx, scan); err != nil {
+		t.Fatalf("first SaveScan: %v", err)
+	}
+	if err := s.SaveScan(ctx, scan); err == nil {
+		t.Error("PR path: duplicate SaveScan must return an error (plain INSERT, not OR IGNORE — KK-1)")
+	}
+}
+
+// TestUnanalyzedDispositions_AppendOnly verifies the append-only invariant (MM-3 / NN-3):
+// a second disposition supersedes the first in GetLatestUnanalyzedDisposition,
+// but the first row is still readable via GetUnanalyzedDispositions (full history).
+func TestUnanalyzedDispositions_AppendOnly(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	_, repoID := setupRepoAndInstallation(t, s)
+
+	// Save a reconciliation run (required FK for unanalyzed_endpoint_state).
+	run := storage.ReconciliationRun{
+		ID:     "run-ao-1",
+		RepoID: repoID,
+		RunAt:  time.Now().UTC(),
+	}
+	if err := s.SaveReconciliationRun(ctx, run); err != nil {
+		t.Fatalf("SaveReconciliationRun: %v", err)
+	}
+
+	// Create an endpoint state row.
+	stateID := fmt.Sprintf("ues-%d-10.0.0.1-443", repoID)
+	now := time.Now().UTC()
+	state := storage.UnanalyzedEndpointState{
+		ID:          stateID,
+		RepoID:      repoID,
+		IP:          "10.0.0.1",
+		Port:        443,
+		FirstSeenAt: now,
+		LastSeenAt:  now,
+		LastSeenRun: run.ID,
+	}
+	if err := s.UpsertUnanalyzedEndpointState(ctx, state); err != nil {
+		t.Fatalf("UpsertUnanalyzedEndpointState: %v", err)
+	}
+
+	// First disposition: benign.
+	d1 := storage.UnanalyzedDisposition{
+		ID:              "disp-1",
+		EndpointStateID: stateID,
+		RepoID:          repoID,
+		Disposition:     "benign",
+		RecordedBy:      "alice",
+		RecordedAt:      now,
+		KnownSetSHA:     "sha-aaa",
+		HitCountAtTime:  5,
+	}
+	if err := s.AppendUnanalyzedDisposition(ctx, d1); err != nil {
+		t.Fatalf("AppendUnanalyzedDisposition d1: %v", err)
+	}
+
+	// Second disposition (supersedes): ticketed.
+	d2 := storage.UnanalyzedDisposition{
+		ID:              "disp-2",
+		EndpointStateID: stateID,
+		RepoID:          repoID,
+		Disposition:     "ticketed",
+		TicketRef:       "JIRA-123",
+		RecordedBy:      "bob",
+		RecordedAt:      now.Add(time.Minute),
+		KnownSetSHA:     "sha-bbb",
+		HitCountAtTime:  7,
+	}
+	if err := s.AppendUnanalyzedDisposition(ctx, d2); err != nil {
+		t.Fatalf("AppendUnanalyzedDisposition d2: %v", err)
+	}
+
+	// GetLatestUnanalyzedDisposition must return d2 (supersedes d1).
+	latest, err := s.GetLatestUnanalyzedDisposition(ctx, stateID)
+	if err != nil {
+		t.Fatalf("GetLatestUnanalyzedDisposition: %v", err)
+	}
+	if latest == nil {
+		t.Fatal("want latest disposition, got nil")
+	}
+	if latest.ID != "disp-2" {
+		t.Errorf("latest: want disp-2, got %q", latest.ID)
+	}
+	if latest.Disposition != "ticketed" {
+		t.Errorf("latest: want ticketed, got %q", latest.Disposition)
+	}
+
+	// GetUnanalyzedDispositions must return BOTH rows, newest first (append-only audit trail).
+	all, err := s.GetUnanalyzedDispositions(ctx, stateID)
+	if err != nil {
+		t.Fatalf("GetUnanalyzedDispositions: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("want 2 dispositions (full history), got %d", len(all))
+	}
+	// Newest first.
+	if all[0].ID != "disp-2" {
+		t.Errorf("first row should be newest (disp-2), got %q", all[0].ID)
+	}
+	if all[1].ID != "disp-1" {
+		t.Errorf("second row should be oldest (disp-1), got %q", all[1].ID)
 	}
 }

@@ -172,9 +172,9 @@ func AuthHandler() {
 		t.Errorf("ID: got %q, want %q", c.ID, "ast:go:net/http:client:Post")
 	}
 
-	// The secondary call site must be recorded in Locations (BP-3).
-	if len(c.Locations) != 1 {
-		t.Fatalf("Locations: got %d entries, want 1 (the 2nd call site)", len(c.Locations))
+	// Both call sites must be recorded in Locations (BP-3).
+	if len(c.Locations) != 2 {
+		t.Fatalf("Locations: got %d entries, want 2 (both call sites)", len(c.Locations))
 	}
 
 	// Both locations must point to the same file.
@@ -202,16 +202,16 @@ func fetchB() { http.Get("https://b.example.com") }
 	if err != nil {
 		t.Fatalf("ScanBytes: %v", err)
 	}
-	// Two call sites to http.Get → ONE capability with primary Location + one Locations entry.
+	// Two call sites to http.Get → ONE capability; both locations in Locations.
 	if len(caps) != 1 {
 		t.Fatalf("got %d capabilities, want 1 (BP-1: deduplicated)", len(caps))
 	}
 	if caps[0].ID != "ast:go:net/http:client:Get" {
 		t.Errorf("ID: got %q, want ast:go:net/http:client:Get", caps[0].ID)
 	}
-	// Second call site recorded in Locations.
-	if len(caps[0].Locations) != 1 {
-		t.Errorf("Locations: got %d entries, want 1", len(caps[0].Locations))
+	// Both call sites recorded in Locations.
+	if len(caps[0].Locations) != 2 {
+		t.Errorf("Locations: got %d entries, want 2 (both call sites)", len(caps[0].Locations))
 	}
 }
 
@@ -238,9 +238,9 @@ func c() { http.Post("https://c.example.com", "application/json", nil) }
 	if caps[0].ID != "ast:go:net/http:client:Post" {
 		t.Errorf("ID: got %q", caps[0].ID)
 	}
-	// Primary location + 2 additional = 2 entries in Locations slice.
-	if len(caps[0].Locations) != 2 {
-		t.Errorf("Locations: got %d entries, want 2 (2nd and 3rd call sites)", len(caps[0].Locations))
+	// All three call sites in Locations slice.
+	if len(caps[0].Locations) != 3 {
+		t.Errorf("Locations: got %d entries, want 3 (all call sites)", len(caps[0].Locations))
 	}
 }
 
@@ -336,5 +336,45 @@ func doWork() {
 	// Inside a named function → RawEvidence should include "in func doWork".
 	if !strings.Contains(caps[0].RawEvidence, "in func doWork") {
 		t.Errorf("RawEvidence %q should contain 'in func doWork'", caps[0].RawEvidence)
+	}
+}
+
+// TestASTScanner_SameFileTwoCallsBothLinesInLocations verifies that when the
+// same capability ID appears twice in one file, both line numbers are present
+// in Locations — not just the second one. This is the regression guard for the
+// first-occurrence Locations initialisation bug: if the struct literal omits
+// Locations, append(nil, loc2) silently drops loc1.
+func TestASTScanner_SameFileTwoCallsBothLinesInLocations(t *testing.T) {
+	// http.Post appears at lines 6 and 7 inside doStuff.
+	src := []byte(`package main
+
+import "net/http"
+
+func doStuff() {
+	http.Post("https://a.example.com", "", nil)
+	http.Post("https://b.example.com", "", nil)
+}
+`)
+	s := scanner.NewASTScanner(buildHTTPRule(t))
+	caps, err := s.ScanBytes(src, "same.go", "go")
+	if err != nil {
+		t.Fatalf("ScanBytes: %v", err)
+	}
+	if len(caps) != 1 {
+		t.Fatalf("expected 1 merged capability, got %d", len(caps))
+	}
+	c := caps[0]
+	if len(c.Locations) != 2 {
+		t.Fatalf("expected 2 Locations (one per call site), got %d: %+v", len(c.Locations), c.Locations)
+	}
+	lines := make(map[int]bool)
+	for _, loc := range c.Locations {
+		lines[loc.Line] = true
+	}
+	if !lines[6] {
+		t.Errorf("Locations missing line 6 (first call site): %+v", c.Locations)
+	}
+	if !lines[7] {
+		t.Errorf("Locations missing line 7 (second call site): %+v", c.Locations)
 	}
 }

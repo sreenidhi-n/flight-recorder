@@ -1,0 +1,16 @@
+# Exclude test files — exec.Command and os.File calls in tests are harness
+# infrastructure, not production capabilities that need human review.
+*_test.go
+e2e/
+
+# Exclude generated code and vendored dependencies
+vendor/
+node_modules/
+.venv/
+venv/
+dist/
+build/
+
+# Exclude IDE / OS artifacts
+.history/
+.DS_Store

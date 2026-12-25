@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -58,8 +59,8 @@ type VerifyResult struct {
 	ScanID      string
 	AllDecided  bool   // true when every capability now has a decision
 	AllConfirmed bool  // true when all decisions are "confirm" (no reverts)
-	ManifestCommitted bool
-	CheckUpdated bool
+	ManifestSnapshotted bool
+	CheckUpdated        bool
 }
 
 // Decide records a developer's confirm/revert decision for one capability.
@@ -84,7 +85,7 @@ func (v *Verifier) Decide(
 		return nil, fmt.Errorf("verifier: scan %s not found", scanID)
 	}
 	if scan.Status == storage.StatusVerified {
-		return nil, fmt.Errorf("verifier: scan %s is already fully verified", scanID)
+		return nil, fmt.Errorf("verifier: scan %s already has all novel capabilities decided", scanID)
 	}
 
 	// --- 2. Validate capability ID belongs to this scan ---
@@ -196,24 +197,27 @@ func (v *Verifier) Decide(
 	}
 	result.AllConfirmed = allConfirmed
 
-	// --- 7. Commit updated manifest (confirmed caps only) ---
-	if tokenErr == nil {
-		manifestContent, commitErr := v.commitManifest(ctx, token, owner, repoName, scan, confirmedCaps)
-		if commitErr != nil {
-			log.Error("verifier: commit manifest", "error", commitErr)
+	// --- 7. Build manifest snapshot from SQLite and save for audit ---
+	// I-8: no longer commits tass.manifest.yaml to the PR branch. SQLite is the
+	// source of truth. Reconstruct from GetKnownCapIDs + capability_metadata.
+	{
+		content, snapErr := v.buildManifestSnapshot(ctx, scan, scan.Capabilities, decided, decidedBy)
+		if snapErr != nil {
+			log.Error("verifier: build manifest snapshot", "error", snapErr)
 		} else {
-			result.ManifestCommitted = true
-			log.Info("verifier: manifest committed")
+			result.ManifestSnapshotted = true
 			snap := storage.ManifestSnapshot{
 				ID:          fmt.Sprintf("mh-%d-%d", scan.RepoID, time.Now().UnixMilli()),
 				RepoID:      scan.RepoID,
 				CommitSHA:   scan.CommitSHA,
-				ContentYAML: string(manifestContent),
+				ContentYAML: string(content),
 				CommittedBy: decidedBy,
 				CommittedAt: time.Now().UTC(),
 			}
 			if snapErr := v.store.SaveManifestSnapshot(ctx, snap); snapErr != nil {
 				log.Error("verifier: save manifest snapshot", "error", snapErr)
+			} else {
+				log.Info("verifier: manifest snapshot saved")
 			}
 		}
 	}
@@ -269,68 +273,211 @@ func (v *Verifier) Decide(
 	return result, nil
 }
 
-// commitManifest fetches the existing manifest at the PR branch (for its SHA),
-// merges confirmed capabilities, commits, and returns the committed YAML content.
-func (v *Verifier) commitManifest(
+// buildManifestSnapshot reconstructs the full manifest from SQLite state
+// without touching the repo branch. Four-branch status model:
+//
+//	Branch 1: cap has a decision in the current cycle's decided map → confirmed/reverted
+//	Branch 2: cap has a decision from a prior merged PR → confirmed/reverted
+//	Branch 3: cap is a CRS init row with no decision → confirmed (baselined)
+//	Branch 4: cap was detected in this scan but never reviewed → auto_detected
+//
+// Branch 4 is the load-bearing post-T-4 case: a PR can merge with some caps
+// undecided. Those caps must appear in the snapshot as auto_detected rather
+// than being silently omitted (D-34 baselined-invisible problem).
+func (v *Verifier) buildManifestSnapshot(
 	ctx context.Context,
-	token, owner, repo string,
 	scan *storage.ScanResult,
-	confirmedCaps []contracts.Capability,
+	allCaps []contracts.Capability,
+	decided map[string]contracts.VerificationDecision,
+	decidedBy string,
 ) ([]byte, error) {
-	// Fetch current manifest at PR branch to get blob SHA (required for update)
-	existing, err := v.app.FetchFile(ctx, token, owner, repo, manifestPath, scan.HeadBranch)
+	// Historical decisions from merged PRs (latest per cap).
+	historicalDecs, err := v.store.GetMergedDecisionsByRepo(ctx, scan.RepoID)
 	if err != nil {
-		return nil, fmt.Errorf("fetch manifest at %s: %w", scan.HeadBranch, err)
+		return nil, fmt.Errorf("buildManifestSnapshot: historical decisions: %w", err)
 	}
 
-	var m *manifest.Manifest
-	existingSHA := ""
-
-	if existing != nil {
-		existingSHA = existing.SHA
-		m, err = manifest.LoadBytes(existing.Content)
-		if err != nil {
-			// Corrupt manifest — start fresh rather than fail
-			m = nil
-		}
+	// baseKnownIDs = caps from merged-PR decisions + CRS init rows.
+	// Used to distinguish branch 3 (init row) from branch 4 (unreviewed scan cap).
+	baseKnownIDs, err := v.store.GetKnownCapIDs(ctx, scan.RepoID)
+	if err != nil {
+		return nil, fmt.Errorf("buildManifestSnapshot: known IDs: %w", err)
 	}
 
-	if m == nil {
-		m = &manifest.Manifest{Version: "1"}
+	// Full snapshot set = baseline + ALL current scan caps (decided and undecided).
+	// Undecided scan caps are not in baseKnownIDs, so they reach branch 4.
+	fullSet := make(map[string]struct{}, len(baseKnownIDs)+len(allCaps))
+	for id := range baseKnownIDs {
+		fullSet[id] = struct{}{}
+	}
+	for _, cap := range allCaps {
+		fullSet[cap.ID] = struct{}{}
 	}
 
-	// Add confirmed capabilities as new entries
+	// Collect all IDs for a single metadata lookup.
+	allIDs := make([]string, 0, len(fullSet))
+	for id := range fullSet {
+		allIDs = append(allIDs, id)
+	}
+
+	metaMap, err := v.store.GetCapabilityMetadata(ctx, scan.RepoID, allIDs)
+	if err != nil {
+		return nil, fmt.Errorf("buildManifestSnapshot: metadata: %w", err)
+	}
+
+	// Build a lookup from scan caps for fallback metadata when capability_metadata
+	// has no row yet (race on very first scan before UpsertCapabilityMetadata runs).
+	scanCapByID := make(map[string]contracts.Capability, len(allCaps))
+	for _, c := range allCaps {
+		scanCapByID[c.ID] = c
+	}
+
 	now := time.Now().UTC()
-	for _, cap := range confirmedCaps {
-		// Use merged Locations when available; fall back to the primary Location.
-		locs := cap.Locations
-		if len(locs) == 0 {
-			locs = []contracts.CodeLocation{cap.Location}
+	m := &manifest.Manifest{
+		Version:     "1",
+		GeneratedAt: now,
+		Repo:        scan.FullName,
+	}
+
+	for capID := range fullSet {
+		var status string
+		if dec, ok := decided[capID]; ok {
+			// Branch 1: current-cycle decision.
+			if dec == contracts.DecisionRevert {
+				status = "reverted"
+			} else {
+				status = "confirmed"
+			}
+		} else if dec, ok := historicalDecs[capID]; ok {
+			// Branch 2: prior merged-PR decision.
+			if dec.Decision == contracts.DecisionRevert {
+				status = "reverted"
+			} else {
+				status = "confirmed"
+			}
+		} else if _, inBase := baseKnownIDs[capID]; inBase {
+			// Branch 3: CRS init row — baselined as approved, no decision needed.
+			status = "confirmed"
+		} else {
+			// Branch 4: detected in this scan but not reviewed by any human.
+			// Represents the post-T-4 common case: PR merged with undecided caps.
+			// auto_detected makes the surface visible to the auditor and PolicyHandler
+			// without asserting a human reviewed it (D-34).
+			status = "auto_detected"
 		}
+
 		entry := manifest.ManifestEntry{
-			ID:          cap.ID,
-			Name:        cap.Name,
-			Category:    cap.Category,
-			Source:      cap.Source,
-			Status:      "confirmed",
-			ConfirmedAt: &now,
-			Locations:   locs,
+			ID:     capID,
+			Status: status,
 		}
-		// Remove any existing entry with this ID (idempotent re-confirm)
-		m.Capabilities = removeEntry(m.Capabilities, cap.ID)
+		if meta, ok := metaMap[capID]; ok {
+			entry.Name = meta.Name
+			entry.Category = meta.Category
+			entry.Source = meta.DetectionLayer
+			entry.Confidence = meta.Confidence
+			// Z-3: sort locations for byte-stable YAML across scans.
+			locs := make([]contracts.CodeLocation, len(meta.Locations))
+			copy(locs, meta.Locations)
+			sort.Slice(locs, func(i, j int) bool {
+				if locs[i].File != locs[j].File {
+					return locs[i].File < locs[j].File
+				}
+				return locs[i].Line < locs[j].Line
+			})
+			entry.Locations = locs
+		} else if sc, ok := scanCapByID[capID]; ok {
+			// Metadata not yet written (race on first scan); fall back to scan cap.
+			locs := sc.Locations
+			if len(locs) == 0 {
+				locs = []contracts.CodeLocation{sc.Location}
+			}
+			sorted := make([]contracts.CodeLocation, len(locs))
+			copy(sorted, locs)
+			sort.Slice(sorted, func(i, j int) bool {
+				if sorted[i].File != sorted[j].File {
+					return sorted[i].File < sorted[j].File
+				}
+				return sorted[i].Line < sorted[j].Line
+			})
+			entry.Name = sc.Name
+			entry.Category = sc.Category
+			entry.Source = sc.Source
+			entry.Confidence = sc.Confidence
+			entry.Locations = sorted
+		}
+
+		if status == "confirmed" {
+			entry.ConfirmedBy = decidedBy
+			entry.ConfirmedAt = &now
+		}
 		m.Capabilities = append(m.Capabilities, entry)
 	}
 
-	content, err := manifest.Marshal(m)
+	// Sort entries for deterministic YAML output (Z-3: locations sorted above per entry).
+	sort.Slice(m.Capabilities, func(i, j int) bool {
+		return m.Capabilities[i].ID < m.Capabilities[j].ID
+	})
+
+	return manifest.Marshal(m)
+}
+
+// BuildMergeSnapshot is called by the webhook closed handler when a PR merges
+// with some caps still undecided (scan.Status != StatusVerified). It builds and
+// saves a manifest snapshot so manifest_history has a record of the merge even
+// when the allDecided path in Decide() was never reached.
+//
+// Undecided caps land as "auto_detected" via branch 4 of buildManifestSnapshot.
+// Already-verified scans are skipped — their snapshot was saved by Decide().
+func (v *Verifier) BuildMergeSnapshot(ctx context.Context, repoID int64, prNumber int) {
+	log := slog.With("repo_id", repoID, "pr", prNumber)
+
+	scans, err := v.store.GetScansByRepo(ctx, repoID, 20)
 	if err != nil {
-		return nil, fmt.Errorf("marshal manifest: %w", err)
+		log.Error("merge snapshot: get scans", "error", err)
+		return
 	}
 
-	if err := v.app.CommitManifest(ctx, token, owner, repo,
-		scan.HeadBranch, content, existingSHA, scan.PRNumber); err != nil {
-		return nil, err
+	var scan *storage.ScanResult
+	for i := range scans {
+		if scans[i].PRNumber == prNumber {
+			scan = &scans[i]
+			break
+		}
 	}
-	return content, nil
+	if scan == nil {
+		return // no scan found for this PR — first-run or scan was dropped
+	}
+	if scan.Status == storage.StatusVerified {
+		return // allDecided path already saved a complete snapshot
+	}
+
+	decisions, err := v.store.GetDecisionsByScan(ctx, scan.ID)
+	if err != nil {
+		log.Error("merge snapshot: get decisions", "error", err)
+		return
+	}
+	decided := decisionMap(decisions)
+
+	content, err := v.buildManifestSnapshot(ctx, scan, scan.Capabilities, decided, "system/merge")
+	if err != nil {
+		log.Error("merge snapshot: build", "error", err)
+		return
+	}
+
+	snap := storage.ManifestSnapshot{
+		ID:          fmt.Sprintf("mh-%d-%d-merge", repoID, time.Now().UnixMilli()),
+		RepoID:      repoID,
+		CommitSHA:   scan.CommitSHA,
+		ContentYAML: string(content),
+		CommittedBy: "system/merge",
+		CommittedAt: time.Now().UTC(),
+	}
+	if err := v.store.SaveManifestSnapshot(ctx, snap); err != nil {
+		log.Error("merge snapshot: save", "error", err)
+	} else {
+		log.Info("merge snapshot: saved for partially-reviewed PR",
+			"scan_id", scan.ID, "total_caps", len(scan.Capabilities), "decided", len(decided))
+	}
 }
 
 // renderProgressComment builds a live-progress PR comment shown after each
@@ -465,16 +612,6 @@ func decisionMap(decisions []storage.VerificationDecision) map[string]contracts.
 		m[d.CapabilityID] = d.Decision
 	}
 	return m
-}
-
-func removeEntry(entries []manifest.ManifestEntry, id string) []manifest.ManifestEntry {
-	out := entries[:0]
-	for _, e := range entries {
-		if e.ID != id {
-			out = append(out, e)
-		}
-	}
-	return out
 }
 
 // sanitizeID makes a capability ID safe for use as part of a storage key.

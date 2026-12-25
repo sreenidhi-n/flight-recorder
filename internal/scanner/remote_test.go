@@ -33,7 +33,7 @@ require github.com/gin-gonic/gin v1.9.1
 		"go.mod": goModBase,
 	}
 
-	cs, err := s.ScanRemote(headFiles, baseDeps)
+	cs, err := s.ScanRemote(headFiles, baseDeps, nil, nil)
 	if err != nil {
 		t.Fatalf("ScanRemote: %v", err)
 	}
@@ -66,7 +66,7 @@ func TestScanRemote_LayerZero_NewFile(t *testing.T) {
 		"requirements.txt": nil, // new file in PR
 	}
 
-	cs, err := s.ScanRemote(headFiles, baseDeps)
+	cs, err := s.ScanRemote(headFiles, baseDeps, nil, nil)
 	if err != nil {
 		t.Fatalf("ScanRemote: %v", err)
 	}
@@ -87,7 +87,7 @@ func main() {}
 	}
 	baseDeps := map[string][]byte{}
 
-	cs, err := s.ScanRemote(headFiles, baseDeps)
+	cs, err := s.ScanRemote(headFiles, baseDeps, nil, nil)
 	if err != nil {
 		t.Fatalf("ScanRemote: %v", err)
 	}
@@ -120,7 +120,7 @@ require (
 		"requirements.txt": nil,
 	}
 
-	cs, err := s.ScanRemote(headFiles, baseDeps)
+	cs, err := s.ScanRemote(headFiles, baseDeps, nil, nil)
 	if err != nil {
 		t.Fatalf("ScanRemote: %v", err)
 	}
@@ -155,7 +155,7 @@ require github.com/stripe/stripe-go/v76 v76.0.0
 		"services/payment/go.mod": nil,
 	}
 
-	cs, err := s.ScanRemote(headFiles, baseDeps)
+	cs, err := s.ScanRemote(headFiles, baseDeps, nil, nil)
 	if err != nil {
 		t.Fatalf("ScanRemote: %v", err)
 	}
@@ -192,7 +192,7 @@ func issueRefund() { http.Post("https://api.stripe.com/refund", "application/jso
 		"internal/refunds/refund.go":  fileB,
 	}
 
-	cs, err := s.ScanRemote(headFiles, nil)
+	cs, err := s.ScanRemote(headFiles, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("ScanRemote: %v", err)
 	}

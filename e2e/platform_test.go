@@ -266,10 +266,10 @@ func TestPhase3_FullFlow(t *testing.T) {
 	gotCheckCreate := mock.checkRunCreated
 	gotCommentCreate := mock.commentCreated
 	mock.mu.Unlock()
-	// Phase 3 creates two check runs: the main TASS scan check and the
-	// "TASS: Dynamic Red-Team" fuzz-coverage check.
-	if gotCheckCreate != 2 {
-		t.Errorf("check run created: want 2 (main + red-team), got %d", gotCheckCreate)
+	// Exactly one check run is created per pipeline run (N-3).
+	// The "TASS: Dynamic Red-Team" check run was removed in T-5.
+	if gotCheckCreate != 1 {
+		t.Errorf("check run created: want 1, got %d (T-5: red-team check deleted)", gotCheckCreate)
 	}
 	if gotCommentCreate != 1 {
 		t.Errorf("PR comment created: want 1, got %d", gotCommentCreate)
@@ -281,8 +281,8 @@ func TestPhase3_FullFlow(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Decide cap=%s: %v", cap.ID, err)
 		}
-		t.Logf("decided cap=%s all_decided=%v manifest_committed=%v check_updated=%v",
-			cap.ID, result.AllDecided, result.ManifestCommitted, result.CheckUpdated)
+		t.Logf("decided cap=%s all_decided=%v manifest_snapshotted=%v check_updated=%v",
+			cap.ID, result.AllDecided, result.ManifestSnapshotted, result.CheckUpdated)
 	}
 
 	// ── Phase 3: Assert post-verification state ──────────────────────────────
@@ -295,17 +295,19 @@ func TestPhase3_FullFlow(t *testing.T) {
 	}
 
 	mock.mu.Lock()
-	gotManifestPut := mock.manifestPut
-	gotManifestContent := string(mock.lastManifestContent)
 	gotConclusion := mock.lastCheckConclusion
 	gotCommentUpdate := mock.commentUpdated
 	mock.mu.Unlock()
 
-	if gotManifestPut == 0 {
-		t.Error("manifest PUT: expected ≥1, got 0")
+	// I-8: manifest is no longer committed to the PR branch; verify SQLite snapshot instead.
+	snapshots, err := store.GetManifestHistory(ctx, req.RepoID, 5)
+	if err != nil {
+		t.Fatalf("GetManifestHistory: %v", err)
 	}
-	if !strings.Contains(gotManifestContent, "confirmed") {
-		t.Errorf("manifest content should contain 'confirmed', got: %s", gotManifestContent)
+	if len(snapshots) == 0 {
+		t.Error("manifest snapshot: expected ≥1 in manifest_history, got 0")
+	} else if !strings.Contains(snapshots[0].ContentYAML, "confirmed") {
+		t.Errorf("manifest snapshot should contain 'confirmed', got: %s", snapshots[0].ContentYAML)
 	}
 	if gotConclusion != string(gh.ConclusionSuccess) {
 		t.Errorf("check conclusion: want success, got %q", gotConclusion)
@@ -315,6 +317,11 @@ func TestPhase3_FullFlow(t *testing.T) {
 	}
 
 	// ── Phase 4: Verify analytics ────────────────────────────────────────────
+	// T-15: mark the PR as merged so decisions count in stats.
+	if err := store.UpdateScanMerged(ctx, req.RepoID, req.PRNumber); err != nil {
+		t.Fatalf("UpdateScanMerged: %v", err)
+	}
+
 	stats, err := store.GetStats(ctx, req.RepoID)
 	if err != nil {
 		t.Fatalf("GetStats: %v", err)

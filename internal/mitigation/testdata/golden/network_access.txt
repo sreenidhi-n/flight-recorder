@@ -1,0 +1,49 @@
+#### Suggested Mitigation: Kubernetes NetworkPolicy — restrict egress
+
+| Field | Value |
+|-------|-------|
+| **Capability** | `HTTP client outbound request` |
+| **ID** | `ast:go:net/http:Client.Do` |
+| **Detected at** | `internal/client/api.go:42` |
+| **Contract rule** | `forbidden` |
+| **Reason** | category "network_access" is forbidden by contract |
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restrict-egress-ast-go-net-http-client-do
+  namespace: default
+  annotations:
+    tass/capability-id: "ast:go:net/http:Client.Do"
+    tass/violation-rule: "forbidden"
+spec:
+  podSelector:
+    matchLabels:
+      app: <your-service-label>
+  policyTypes:
+    - Egress
+  egress:
+    # Allow DNS resolution (required for all outbound traffic)
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow HTTPS to explicitly approved destinations only.
+    # Replace ipBlock.cidr or add a namespaceSelector for internal services.
+    - ports:
+        - protocol: TCP
+          port: 443
+      to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16  # link-local
+              - 10.0.0.0/8      # RFC-1918 (remove if internal services needed)
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+  # All other egress is denied by the absence of a matching rule.
+```
+
+> ⚠️ This snippet is a generated starting point. Review and adapt it for your specific infrastructure before applying.

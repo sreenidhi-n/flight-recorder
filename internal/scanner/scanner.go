@@ -3,6 +3,7 @@
 package scanner
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -12,8 +13,14 @@ import (
 	"time"
 
 	"github.com/tass-security/tass/pkg/contracts"
+	"github.com/tass-security/tass/pkg/errs"
 	"github.com/tass-security/tass/pkg/tassignore"
 )
+
+// ErrObjectNotFound re-exports errs.ErrObjectNotFound for callers that import
+// only this package. The canonical definition lives in pkg/errs so the same
+// sentinel serves both git subprocess and GitHub Contents API paths.
+var ErrObjectNotFound = errs.ErrObjectNotFound
 
 // skipDirs is the set of directory names to skip during repo walks.
 // These directories contain generated, vendored, or non-project code.
@@ -52,6 +59,38 @@ func New(registry map[string]DepParser, astScanner *ASTScanner) *Scanner {
 		registry:   registry,
 		astScanner: astScanner,
 	}
+}
+
+// RulesHash returns the 16-char hex hash of the loaded rule content, or ""
+// if no AST scanner is set (Layer 1 disabled). Used as a cache key (J-1/D-26).
+func (s *Scanner) RulesHash() string {
+	if s.astScanner == nil {
+		return ""
+	}
+	return s.astScanner.RulesHash
+}
+
+// ScanBaseCapIDs scans a single file's bytes at the base branch and returns
+// the capability IDs found by the AST scanner. Used by the pipeline to populate
+// the base cap cache (J-1) for files that were not in the cache.
+// Returns nil if Layer 1 is disabled or no caps are found.
+func (s *Scanner) ScanBaseCapIDs(content []byte, path string) []string {
+	if s.astScanner == nil || content == nil {
+		return nil
+	}
+	lang, ok := extToLang[strings.ToLower(filepath.Ext(path))]
+	if !ok {
+		return nil
+	}
+	caps, err := s.astScanner.ScanBytes(content, path, lang)
+	if err != nil {
+		return nil
+	}
+	ids := make([]string, 0, len(caps))
+	for _, c := range caps {
+		ids = append(ids, c.ID)
+	}
+	return ids
 }
 
 // ScanRepo performs a full scan of a local repository: all dependency files
@@ -134,6 +173,13 @@ func (s *Scanner) ScanDiff(repoRoot, baseBranch string) (*contracts.CapabilitySe
 		}, nil
 	}
 
+	// Validate the base ref once before any per-file fetches. A bad ref is an
+	// operational error — abort so the caller sees a real error rather than a
+	// silently empty base set that turns everything into a false novel finding.
+	if err := validateRef(repoRoot, baseBranch); err != nil {
+		return nil, fmt.Errorf("scanner.ScanDiff: %w", err)
+	}
+
 	// byID maps capability ID → index in caps for cross-file location merging.
 	byID := make(map[string]int)
 	var caps []contracts.Capability
@@ -152,8 +198,13 @@ func (s *Scanner) ScanDiff(repoRoot, baseBranch string) (*contracts.CapabilitySe
 
 		baseContent, err := gitShowFile(repoRoot, baseBranch, relFile)
 		if err != nil {
-			slog.Warn("scanner.ScanDiff: could not fetch base content, treating as new file",
-				"file", relFile, "err", err)
+			if errors.Is(err, errs.ErrObjectNotFound) {
+				// Normal path for files added in this PR — no base content to diff against.
+				slog.Debug("scanner.ScanDiff: file absent at base ref (new file)", "file", relFile)
+			} else {
+				slog.Warn("scanner.ScanDiff: git error fetching base content, treating as new file",
+					"file", relFile, "err", err)
+			}
 			baseContent = nil
 		}
 
@@ -183,7 +234,7 @@ func (s *Scanner) ScanDiff(repoRoot, baseBranch string) (*contracts.CapabilitySe
 		}
 	}
 
-	// --- Layer 1: AST scan changed source files ---
+	// --- Layer 1: AST scan changed source files (with AP-1 base subtraction) ---
 	if s.astScanner != nil {
 		for _, relFile := range changedFiles {
 			if ignore.ShouldIgnore(relFile) {
@@ -201,14 +252,35 @@ func (s *Scanner) ScanDiff(repoRoot, baseBranch string) (*contracts.CapabilitySe
 				continue
 			}
 
-			fileCaps, err := s.astScanner.ScanBytes(content, relFile, lang)
+			headCaps, err := s.astScanner.ScanBytes(content, relFile, lang)
 			if err != nil {
 				slog.Warn("scanner.ScanDiff: AST scan failed, skipping",
 					"file", relFile, "err", err)
 				continue
 			}
 
-			for _, c := range fileCaps {
+			// AP-1: subtract pre-existing caps from the base version of this file.
+			var baseCapIDs map[string]struct{}
+			baseContent, baseErr := gitShowFile(repoRoot, baseBranch, relFile)
+			if baseErr == nil && baseContent != nil {
+				baseCaps, scanErr := s.astScanner.ScanBytes(baseContent, relFile, lang)
+				if scanErr == nil {
+					baseCapIDs = make(map[string]struct{}, len(baseCaps))
+					for _, bc := range baseCaps {
+						baseCapIDs[bc.ID] = struct{}{}
+					}
+				}
+			} else if baseErr != nil && !errors.Is(baseErr, errs.ErrObjectNotFound) {
+				slog.Warn("scanner.ScanDiff: base AST fetch failed, treating all caps as novel",
+					"file", relFile, "err", baseErr)
+			}
+
+			for _, c := range headCaps {
+				if baseCapIDs != nil {
+					if _, preExisting := baseCapIDs[c.ID]; preExisting {
+						continue
+					}
+				}
 				if idx, dup := byID[c.ID]; dup {
 					caps[idx].Locations = appendLocation(caps[idx].Locations, c.Location)
 				} else {
@@ -247,7 +319,14 @@ func (s *Scanner) ScanDiff(repoRoot, baseBranch string) (*contracts.CapabilitySe
 // Because DepParser and ASTScanner both operate on []byte, this implementation
 // requires no filesystem access. Source code is processed in memory only and
 // never written to disk or stored — only the resulting CapabilitySet is kept.
-func (s *Scanner) ScanRemote(headFiles, baseDeps map[string][]byte, ignoreContent ...[]byte) (*contracts.CapabilitySet, error) {
+// ScanRemote scans a remote PR.
+// headFiles: all changed files (dep + source) at the PR head.
+// baseDeps: base-branch content for dep files (nil entry = new file).
+// baseSources: base-branch content for source files (nil entry = new file, nil map = skip subtraction).
+// baseCapIDsOverride: pre-computed base cap ID sets from cache (J-1). When a file path is present
+// here, its cap IDs are used directly instead of scanning baseSources[path].
+// ignoreContent: optional .tassignore file bytes.
+func (s *Scanner) ScanRemote(headFiles, baseDeps, baseSources map[string][]byte, baseCapIDsOverride map[string][]string, ignoreContent ...[]byte) (*contracts.CapabilitySet, error) {
 	var ignore *tassignore.Matcher
 	if len(ignoreContent) > 0 && ignoreContent[0] != nil {
 		ignore = tassignore.LoadBytes(ignoreContent[0])
@@ -258,6 +337,11 @@ func (s *Scanner) ScanRemote(headFiles, baseDeps map[string][]byte, ignoreConten
 	// byID maps capability ID → index in caps for cross-file location merging.
 	byID := make(map[string]int)
 	var caps []contracts.Capability
+
+	// byIDHead maps capability ID → index in allHeadCaps for CRS deduplication.
+	// allHeadCaps accumulates every cap at head BEFORE base-subtraction (T-4b / CRS).
+	byIDHead := make(map[string]int)
+	var allHeadCaps []contracts.Capability
 
 	// --- Layer 0: dependency file diffing ---
 	for path, headContent := range headFiles {
@@ -290,6 +374,24 @@ func (s *Scanner) ScanRemote(headFiles, baseDeps map[string][]byte, ignoreConten
 				caps = append(caps, c)
 			}
 		}
+
+		// T-4b: also capture all head capabilities for the dep file (not just the diff).
+		// Re-parse head to get the full set, independent of base.
+		if headContent != nil {
+			allHeadDepCaps, parseErr := parser.ParseBytes(headContent)
+			if parseErr == nil {
+				for _, c := range allHeadDepCaps {
+					c.Location.File = path
+					if idx, dup := byIDHead[c.ID]; dup {
+						allHeadCaps[idx].Locations = appendLocation(allHeadCaps[idx].Locations, c.Location)
+					} else {
+						initLocations(&c)
+						byIDHead[c.ID] = len(allHeadCaps)
+						allHeadCaps = append(allHeadCaps, c)
+					}
+				}
+			}
+		}
 	}
 
 	// --- Layer 1: AST scan source files ---
@@ -298,19 +400,61 @@ func (s *Scanner) ScanRemote(headFiles, baseDeps map[string][]byte, ignoreConten
 			if ignore.ShouldIgnore(path) {
 				continue
 			}
-			lang, ok := extToLang[strings.ToLower(filepath.Ext(path))]
+			ext := strings.ToLower(filepath.Ext(path))
+			lang, ok := extToLang[ext]
 			if !ok {
 				continue
 			}
 
-			fileCaps, err := s.astScanner.ScanBytes(content, path, lang)
+			headCaps, err := s.astScanner.ScanBytes(content, path, lang)
 			if err != nil {
 				slog.Warn("scanner.ScanRemote: AST scan failed, skipping",
 					"file", path, "err", err)
 				continue
 			}
 
-			for _, c := range fileCaps {
+			// T-4b: add all head caps to allHeadCaps BEFORE base-subtraction.
+			for _, c := range headCaps {
+				if idx, dup := byIDHead[c.ID]; dup {
+					allHeadCaps[idx].Locations = appendLocation(allHeadCaps[idx].Locations, c.Location)
+				} else {
+					initLocations(&c)
+					byIDHead[c.ID] = len(allHeadCaps)
+					allHeadCaps = append(allHeadCaps, c)
+				}
+			}
+
+			// AP-1: subtract pre-existing caps from the base version of this file.
+			// Check cache first (J-1); fall back to scanning baseSources content.
+			var baseCapIDs map[string]struct{}
+			if cachedIDs, ok2 := baseCapIDsOverride[path]; ok2 {
+				// Cache hit — use pre-computed IDs directly, skip AST scan of base.
+				baseCapIDs = make(map[string]struct{}, len(cachedIDs))
+				for _, id := range cachedIDs {
+					baseCapIDs[id] = struct{}{}
+				}
+			} else if baseSources != nil {
+				baseContent, hasBase := baseSources[path]
+				if hasBase && baseContent != nil {
+					baseCaps, baseErr := s.astScanner.ScanBytes(baseContent, path, lang)
+					if baseErr == nil {
+						baseCapIDs = make(map[string]struct{}, len(baseCaps))
+						for _, bc := range baseCaps {
+							baseCapIDs[bc.ID] = struct{}{}
+						}
+					} else {
+						slog.Warn("scanner.ScanRemote: base AST scan failed, treating all as novel",
+							"file", path, "err", baseErr)
+					}
+				}
+			}
+
+			for _, c := range headCaps {
+				if baseCapIDs != nil {
+					if _, preExisting := baseCapIDs[c.ID]; preExisting {
+						continue // not novel — existed in base
+					}
+				}
 				if idx, dup := byID[c.ID]; dup {
 					caps[idx].Locations = appendLocation(caps[idx].Locations, c.Location)
 				} else {
@@ -323,8 +467,9 @@ func (s *Scanner) ScanRemote(headFiles, baseDeps map[string][]byte, ignoreConten
 	}
 
 	return &contracts.CapabilitySet{
-		ScanTime:     time.Now().UTC(),
-		Capabilities: caps,
+		ScanTime:            time.Now().UTC(),
+		Capabilities:        caps,
+		AllHeadCapabilities: allHeadCaps,
 	}, nil
 }
 
@@ -471,15 +616,38 @@ func gitChangedFiles(repoRoot, baseBranch string) ([]string, error) {
 	return files, nil
 }
 
+// validateRef verifies that ref names a reachable commit object in repoRoot.
+// Call once per scan before any gitShowFile calls. If this returns a non-nil
+// error the ref is operationally bad (bad object name, non-commit, git not
+// available) and the scan must not proceed.
+func validateRef(repoRoot, ref string) error {
+	cmd := exec.Command("git", "-C", repoRoot, "cat-file", "-e", ref+"^{commit}")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("invalid git ref %q: %w", ref, err)
+	}
+	return nil
+}
+
 // gitShowFile fetches a file's content at a given ref using `git show ref:path`.
-// Returns nil, nil if the file did not exist at that ref (new file in PR).
+//
+// The caller MUST have validated ref with validateRef before calling this function.
+// After validation, a git exit (exec.ExitError) means the path does not exist at
+// the ref → ErrObjectNotFound. Any other error type (fork/exec failure, context
+// cancellation, corrupt pack) is propagated unwrapped — it is NOT ErrObjectNotFound.
+//
+// T-2 note: if this function is ever called with a HEAD-equivalent ref in addition
+// to the base ref, that ref must also be validated with validateRef beforehand.
 func gitShowFile(repoRoot, ref, relPath string) ([]byte, error) {
 	cmd := exec.Command("git", "-C", repoRoot, "show", ref+":"+relPath)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	out, err := cmd.Output()
 	if err != nil {
-		// Exit code 128 = file not found at ref (new file). Treat as nil base.
-		return nil, nil //nolint:nilerr
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return nil, errs.ErrObjectNotFound
+		}
+		return nil, err
 	}
 	return out, nil
 }
